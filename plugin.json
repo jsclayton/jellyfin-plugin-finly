@@ -1,0 +1,9 @@
+{
+  "guid": "9473d908-67d5-4f8f-8ef1-b73268d3ffc0",
+  "name": "Finly",
+  "overview": "New episode and season alerts for the Finly app",
+  "description": "Tells the Finly app on iPhone and iPad about new episodes and seasons, as sealed messages through a relay that cannot read them.",
+  "owner": "Code Monkey Labs",
+  "category": "Notifications",
+  "targetAbi": "10.11.9.0"
+}

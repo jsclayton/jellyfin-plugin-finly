@@ -5,7 +5,7 @@
 #   scripts/manifest-entry.sh <version: a.b.c.d> <zip> <changelog file> [timestamp]
 #
 # `sourceUrl` is the zip's file name, not a URL. The serving side replaces it with an absolute
-# URL whose path ends in `.zip` (README, "Publish a release").
+# URL whose path ends in `.zip`.
 set -euo pipefail
 
 if [[ $# -lt 3 || $# -gt 4 ]]; then

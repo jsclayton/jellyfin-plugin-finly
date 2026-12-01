@@ -5,7 +5,7 @@ set shell := ["bash", "-uc"]
 project := "Jellyfin.Plugin.Finly/Jellyfin.Plugin.Finly.csproj"
 out := "Jellyfin.Plugin.Finly/bin/Release/net9.0"
 
-# The image the dashboard's plugin page shows. Its source is assets/plugin-image.svg (just image).
+# The image the dashboard's plugin page shows. Its source is assets/plugin-image.svg (just render-image).
 image := "assets/plugin-image.png"
 
 # The assemblies the plugin ships. Everything else in the build output is Jellyfin's own,

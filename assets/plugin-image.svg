@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="644" viewBox="0 0 1000 644">
   <title>Finly</title>
-  <!-- Generated: the logo is finly-ios Finly/Finly.icon/Assets/finly-logo.svg; the wordmark is
-       Inter Display (SIL Open Font License 1.1), as outlines, so no font is needed to draw it. -->
+  <!-- Generated: the mark is the Finly logo; the wordmark is Inter Display (SIL Open Font
+       License 1.1), as outlines, so no font is needed to draw it. -->
   <defs>
     <radialGradient id="glowA" cx="0.18" cy="0.12" r="0.75">
       <stop offset="0" stop-color="#aa5cc3" stop-opacity="0.42"/>

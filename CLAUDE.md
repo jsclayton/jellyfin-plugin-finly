@@ -13,14 +13,14 @@ Finly for Jellyfin: a Jellyfin server plugin that tells the Finly app about new 
 - `scripts/`: the release scripts, the load check and the image renderer.
 - `CHANGELOG.md`: one `## a.b.c` section per release.
 
-Warnings are errors in both projects. Jellyfin's own packages are referenced with `<ExcludeAssets>runtime</ExcludeAssets>`: the server provides them. A third-party assembly the plugin ships goes in the justfile's `assemblies` list.
+Warnings are errors in both projects. Jellyfin's own packages are referenced with `<ExcludeAssets>runtime</ExcludeAssets>`: the server provides them. A third-party assembly the plugin ships goes in the justfile's `assemblies` list, and its licence notice in `THIRD-PARTY-NOTICES.txt`, which the zip carries.
 
 ## Commands
 
 ```sh
 just build          # dotnet build, Release, warnings as errors
 just test           # dotnet test
-just package        # the release zip, with meta.json and the image, in dist/
+just package        # the release zip, with meta.json, the image and the notices, in dist/
 just load <image>   # start that Jellyfin image in Docker with the packaged plugin, and check it loaded
 ```
 

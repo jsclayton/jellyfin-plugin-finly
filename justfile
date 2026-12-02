@@ -8,6 +8,9 @@ out := "Jellyfin.Plugin.Finly/bin/Release/net9.0"
 # The image the dashboard's plugin page shows. Its source is assets/plugin-image.svg (just render-image).
 image := "assets/plugin-image.png"
 
+# The notices of the third-party software the zip ships, which their licences require in every copy.
+notices := "THIRD-PARTY-NOTICES.txt"
+
 # The assemblies the plugin ships. Everything else in the build output is Jellyfin's own,
 # and must load from the server, not from the plugin's folder.
 assemblies := "Jellyfin.Plugin.Finly.dll BouncyCastle.Cryptography.dll"
@@ -42,7 +45,7 @@ package version="": (build version)
     for dll in {{ assemblies }}; do
         cp "{{ out }}/$dll" "$stage/"
     done
-    cp "{{ image }}" "$stage/"
+    cp "{{ image }}" "{{ notices }}" "$stage/"
     # Jellyfin keeps the zip's autoUpdate when it installs from a repository, so it must be true.
     jq -n \
         --slurpfile plugin plugin.json \

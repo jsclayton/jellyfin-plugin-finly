@@ -76,6 +76,8 @@ unzip -p "$zip" meta.json | jq -e --arg v "$jellyfin_version" '.version == $v an
 # it when it installs from the repository (PluginManager.ReconcileManifest), so it must be in the zip.
 image=$(unzip -p "$zip" meta.json | jq -er '.imagePath // empty') || fail "the zip's meta.json has no imagePath"
 unzip -l "$zip" "$image" >/dev/null 2>&1 || fail "the zip's meta.json names $image, which the zip does not hold"
+# The licences of the third-party assemblies the zip ships require their notices in every copy.
+unzip -l "$zip" THIRD-PARTY-NOTICES.txt >/dev/null 2>&1 || fail "the zip lacks THIRD-PARTY-NOTICES.txt"
 
 echo
 echo "Release $tag, at $head"

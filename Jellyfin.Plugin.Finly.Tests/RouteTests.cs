@@ -1,0 +1,408 @@
+using System.Reflection;
+using System.Text.Json;
+using Jellyfin.Plugin.Finly.Api;
+using MediaBrowser.Controller.Net;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Routing;
+
+namespace Jellyfin.Plugin.Finly.Tests;
+
+/// <summary>The plugin's routes (PROTOCOL.md § 11): info, register and remove.</summary>
+public sealed class RouteTests : IDisposable
+{
+    private static readonly Guid Ann = Guid.Parse("a0000000-0000-0000-0000-000000000001");
+    private static readonly Guid Bob = Guid.Parse("b0000000-0000-0000-0000-000000000002");
+
+    private readonly TestServer _server = new();
+
+    public RouteTests()
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 11, "ann-phone-token");
+        _server.Devices.SignIn(Ann, "ann-ipad", 12, "ann-ipad-token");
+        _server.Devices.SignIn(Bob, "bob-phone", 21, "bob-phone-token");
+    }
+
+    public void Dispose() => _server.Dispose();
+
+    [Fact]
+    public void RoutesAreTheProtocolsAndNeedASignIn()
+    {
+        var controller = typeof(FinlyController);
+        Assert.Equal("Finly", controller.GetCustomAttribute<RouteAttribute>()!.Template);
+        Assert.NotNull(controller.GetCustomAttribute<AuthorizeAttribute>());
+
+        (string Method, string Template) RouteOf(string action)
+        {
+            var http = controller.GetMethod(action)!.GetCustomAttribute<HttpMethodAttribute>()!;
+            return (http.HttpMethods.Single(), http.Template!);
+        }
+
+        Assert.Equal(("GET", "Info"), RouteOf(nameof(FinlyController.GetInfo)));
+        Assert.Equal(("PUT", "v1/Subscription"), RouteOf(nameof(FinlyController.PutSubscription)));
+        Assert.Equal(("DELETE", "v1/Subscription"), RouteOf(nameof(FinlyController.DeleteSubscription)));
+    }
+
+    [Fact]
+    public async Task InfoSaysWhatThePluginSpeaksAndThatThisSignInHasNoSubscription()
+    {
+        _server.AsSignIn("ann-phone-token");
+
+        var info = await _server.Info();
+
+        Assert.Equal(200, info.Status);
+        var version = typeof(Plugin).Assembly.GetName().Version!.ToString(3);
+        Assert.Equal(version, info.Json.GetProperty("version").GetString());
+        Assert.Equal("[1]", info.Json.GetProperty("protocols").GetRawText());
+        Assert.True(info.Json.GetProperty("enabled").GetBoolean());
+        Assert.Equal("https://getfinly.app/apns", info.Json.GetProperty("relay").GetString());
+        Assert.Equal("[1]", info.Json.GetProperty("blobVersions").GetRawText());
+        Assert.Equal("""{"registered":false}""", info.Json.GetProperty("subscription").GetRawText());
+    }
+
+    [Fact]
+    public async Task InfoGivesTheRelayInNormalFormAndSaysWhenSendingIsOff()
+    {
+        _server.AsSignIn("ann-phone-token");
+        _server.Configuration.Relay = "HTTPS://Relay.Example.com:443/apns/";
+        _server.Configuration.Enabled = false;
+
+        var info = await _server.Info();
+
+        Assert.False(info.Json.GetProperty("enabled").GetBoolean());
+        Assert.Equal("https://relay.example.com/apns", info.Json.GetProperty("relay").GetString());
+    }
+
+    [Fact]
+    public async Task InfoSaysSendingIsOffWhenTheRelayIsNotHttps()
+    {
+        _server.AsSignIn("ann-phone-token");
+        _server.Configuration.Relay = "http://relay.example.com/apns";
+
+        var info = await _server.Info();
+
+        Assert.False(info.Json.GetProperty("enabled").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, info.Json.GetProperty("relay").ValueKind);
+    }
+
+    [Fact]
+    public async Task RegisterCreatesTheSubscriptionAndInfoReportsIt()
+    {
+        _server.AsSignIn("ann-phone-token");
+
+        var put = await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+
+        Assert.Equal(200, put.Status);
+        Assert.Equal("""{"registered":true,"blobVersion":1,"expiresAt":"2027-01-30T19:01:40Z"}""", put.Json.GetRawText());
+
+        var info = await _server.Info();
+        Assert.Equal(put.Json.GetRawText(), info.Json.GetProperty("subscription").GetRawText());
+
+        var stored = Assert.Single(_server.Store.Load());
+        Assert.Equal(Ann, stored.UserId);
+        Assert.Equal("ann-phone", stored.DeviceId);
+        Assert.Equal(11, stored.DeviceRowId);
+        Assert.Equal(TestServer.Base64UrlOf(TestServer.Handle()), stored.Handle);
+        Assert.Equal(TestServer.Key(), stored.PublicKey);
+        Assert.Equal(1, stored.BlobVersion);
+        Assert.Equal(_server.Time.Now, stored.Created);
+        Assert.Equal(_server.Time.Now, stored.Renewed);
+    }
+
+    [Fact]
+    public async Task RegisterAgainRenewsKeepingTheCreationDate()
+    {
+        _server.AsSignIn("ann-phone-token");
+        var created = _server.Time.Now;
+        await _server.Put(TestServer.Handle(1), TestServer.Key(1), 1);
+
+        _server.Time.Now = created.AddDays(20);
+        var put = await _server.Put(TestServer.Handle(2), TestServer.Key(2), 1);
+
+        Assert.Equal(200, put.Status);
+        Assert.Equal("2027-02-19T19:01:40Z", put.Json.GetProperty("expiresAt").GetString());
+        var stored = Assert.Single(_server.Store.Load());
+        Assert.Equal(TestServer.Base64UrlOf(TestServer.Handle(2)), stored.Handle);
+        Assert.Equal(TestServer.Key(2), stored.PublicKey);
+        Assert.Equal(created, stored.Created);
+        Assert.Equal(created.AddDays(20), stored.Renewed);
+    }
+
+    [Fact]
+    public async Task RegisterSurvivesARestart()
+    {
+        _server.AsSignIn("ann-phone-token");
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+
+        _server.Restart();
+
+        Assert.True((await _server.Info()).Json.GetProperty("subscription").GetProperty("registered").GetBoolean());
+    }
+
+    [Fact]
+    public async Task RegisterFromANewSignInOnTheSamePhoneReplacesTheOldOneAsNew()
+    {
+        _server.AsSignIn("ann-phone-token");
+        await _server.Put(TestServer.Handle(1), TestServer.Key(1), 1);
+
+        // Ann signs in again on the same phone: Jellyfin makes a new row, with a new Id, for the same DeviceId.
+        _server.Devices.Rows.RemoveAll(d => d.Id == 11);
+        _server.Devices.SignIn(Ann, "ann-phone", 13, "ann-phone-token-2");
+        _server.Time.Now = _server.Time.Now.AddDays(3);
+        _server.AsSignIn("ann-phone-token-2");
+
+        var info = await _server.Info();
+        Assert.Equal("""{"registered":false}""", info.Json.GetProperty("subscription").GetRawText());
+
+        await _server.Put(TestServer.Handle(2), TestServer.Key(2), 1);
+
+        var stored = Assert.Single(_server.Store.Load());
+        Assert.Equal(13, stored.DeviceRowId);
+        Assert.Equal(_server.Time.Now, stored.Created);
+        Assert.Equal(TestServer.Key(2), stored.PublicKey);
+    }
+
+    [Fact]
+    public async Task RemoveDeletesTheSubscription()
+    {
+        _server.AsSignIn("ann-phone-token");
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+
+        var delete = await _server.Delete();
+
+        Assert.Equal(204, delete.Status);
+        Assert.Empty(_server.Store.Load());
+        Assert.Equal("""{"registered":false}""", (await _server.Info()).Json.GetProperty("subscription").GetRawText());
+    }
+
+    [Fact]
+    public async Task RemoveWithNoSubscriptionAnswers204()
+    {
+        _server.AsSignIn("ann-phone-token");
+
+        Assert.Equal(204, (await _server.Delete()).Status);
+    }
+
+    [Fact]
+    public async Task ApiKeyIsRefusedOnEveryRoute()
+    {
+        _server.Authorization.Info = new AuthorizationInfo { Token = "an-api-key", IsApiKey = true, IsAuthenticated = true };
+
+        foreach (var answer in new[] { await _server.Info(), await _server.Put(TestServer.Handle(), TestServer.Key(), 1), await _server.Delete() })
+        {
+            Assert.Equal(403, answer.Status);
+            Assert.Equal("not_a_sign_in", answer.Error);
+        }
+
+        Assert.Empty(_server.Store.Load());
+    }
+
+    [Fact]
+    public async Task TokenWithNoSignInIsRefused()
+    {
+        _server.AsSignIn("a-token-whose-sign-in-ended");
+
+        Assert.Equal(401, (await _server.Info()).Status);
+        Assert.Equal(401, (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Status);
+        Assert.Equal(401, (await _server.Delete()).Status);
+        Assert.Empty(_server.Store.Load());
+    }
+
+    [Fact]
+    public async Task RequestWithNoTokenIsRefusedWithoutMatchingEverySignIn()
+    {
+        _server.Authorization.Info = new AuthorizationInfo { DeviceId = "ann-phone" };
+
+        Assert.Equal(401, (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Status);
+        Assert.Empty(_server.Store.Load());
+    }
+
+    [Fact]
+    public async Task SignInIsFoundByTheTokenNeverByTheHeadersDeviceId()
+    {
+        // Ann's iPad names her phone's DeviceId in its header. Jellyfin passes that on unchecked.
+        _server.AsSignIn("ann-ipad-token", headerDeviceId: "ann-phone");
+
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+
+        var stored = Assert.Single(_server.Store.Load());
+        Assert.Equal("ann-ipad", stored.DeviceId);
+        Assert.Equal(12, stored.DeviceRowId);
+        Assert.All(_server.Devices.Queries.Where(q => q.AccessToken is not null), q => Assert.Null(q.DeviceId));
+    }
+
+    [Fact]
+    public async Task RequestNamingAnotherSignInCanNeitherSeeNorRemoveIt()
+    {
+        _server.AsSignIn("bob-phone-token");
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+
+        // Ann names Bob's DeviceId in the header, and Bob's user and device in the body.
+        _server.AsSignIn("ann-phone-token", headerDeviceId: "bob-phone");
+        Assert.Equal("""{"registered":false}""", (await _server.Info()).Json.GetProperty("subscription").GetRawText());
+        Assert.Equal(204, (await _server.Delete()).Status);
+        var body = JsonSerializer.Serialize(new
+        {
+            handle = TestServer.Base64UrlOf(TestServer.Handle(3)),
+            publicKey = TestServer.Base64UrlOf(TestServer.Key(3)),
+            blobVersions = new[] { 1 },
+            userId = Bob,
+            deviceId = "bob-phone",
+        });
+        Assert.Equal(200, (await _server.Put(body)).Status);
+
+        var stored = _server.Store.Load();
+        Assert.Equal(2, stored.Count);
+        var bobs = Assert.Single(stored, s => s.UserId == Bob);
+        Assert.Equal(TestServer.Key(), bobs.PublicKey);
+        var anns = Assert.Single(stored, s => s.UserId == Ann);
+        Assert.Equal("ann-phone", anns.DeviceId);
+    }
+
+    [Fact]
+    public async Task RegisterIsRefusedWhenSendingIsOff()
+    {
+        _server.AsSignIn("ann-phone-token");
+        _server.Configuration.Enabled = false;
+
+        var put = await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+
+        Assert.Equal(503, put.Status);
+        Assert.Equal("disabled", put.Error);
+        Assert.Empty(_server.Store.Load());
+    }
+
+    [Theory]
+    [InlineData("not json")]
+    [InlineData("")]
+    [InlineData("[]")]
+    [InlineData("""{"publicKey":"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk","blobVersions":[1]}""")]
+    [InlineData("""{"handle":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc","blobVersions":[1]}""")]
+    [InlineData("""{"handle":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc","publicKey":"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk"}""")]
+    [InlineData("""{"handle":7,"publicKey":"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk","blobVersions":[1]}""")]
+    [InlineData("""{"handle":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc","publicKey":null,"blobVersions":[1]}""")]
+    [InlineData("""{"handle":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc","publicKey":"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk","blobVersions":1}""")]
+    [InlineData("""{"handle":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc","publicKey":"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk","blobVersions":["1"]}""")]
+    [InlineData("""{"handle":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc","publicKey":"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk","blobVersions":[1.5]}""")]
+    public async Task RegisterRefusesABodyThatIsNotTheRequest(string body)
+    {
+        _server.AsSignIn("ann-phone-token");
+
+        var put = await _server.Put(body);
+
+        Assert.Equal(400, put.Status);
+        Assert.Equal("bad_request", put.Error);
+        Assert.Empty(_server.Store.Load());
+    }
+
+    [Fact]
+    public async Task RegisterRefusesABodyOver4KB()
+    {
+        _server.AsSignIn("ann-phone-token");
+        var body = JsonSerializer.Serialize(new
+        {
+            handle = TestServer.Base64UrlOf(TestServer.Handle()),
+            publicKey = TestServer.Base64UrlOf(TestServer.Key()),
+            blobVersions = new[] { 1 },
+            padding = new string('x', 4096),
+        });
+
+        var put = await _server.Put(body);
+
+        Assert.Equal(400, put.Status);
+        Assert.Equal("bad_request", put.Error);
+    }
+
+    public static TheoryData<string> BadHandles() => new()
+    {
+        TestServer.Base64UrlOf(new byte[29]),
+        TestServer.Base64UrlOf(new byte[1025]),
+        Convert.ToBase64String(TestServer.Handle(0xfb)), // the standard alphabet, padded
+        TestServer.Base64UrlOf(TestServer.Handle()) + "=",
+        "not base64url!",
+        string.Empty,
+    };
+
+    [Theory]
+    [MemberData(nameof(BadHandles))]
+    public async Task RegisterRefusesABadHandle(string handle)
+    {
+        _server.AsSignIn("ann-phone-token");
+
+        var put = await _server.Put(JsonSerializer.Serialize(new { handle, publicKey = TestServer.Base64UrlOf(TestServer.Key()), blobVersions = new[] { 1 } }));
+
+        Assert.Equal(400, put.Status);
+        Assert.Equal("bad_handle", put.Error);
+    }
+
+    [Theory]
+    [InlineData(30)]
+    [InlineData(1024)]
+    public async Task RegisterTakesAHandleOf30To1024Bytes(int length)
+    {
+        _server.AsSignIn("ann-phone-token");
+
+        var put = await _server.Put(Enumerable.Repeat((byte)7, length).ToArray(), TestServer.Key(), 1);
+
+        Assert.Equal(200, put.Status);
+    }
+
+    public static TheoryData<string> BadKeys() => new()
+    {
+        TestServer.Base64UrlOf(new byte[31]),
+        TestServer.Base64UrlOf(new byte[33]),
+        TestServer.Base64UrlOf(new byte[32]), // all zeros: a low-order point
+        TestServer.Base64UrlOf(Convert.FromHexString("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800")),
+        Convert.ToBase64String(TestServer.Key(0xfb)),
+        "not base64url!",
+    };
+
+    [Theory]
+    [MemberData(nameof(BadKeys))]
+    public async Task RegisterRefusesABadPublicKey(string publicKey)
+    {
+        _server.AsSignIn("ann-phone-token");
+
+        var put = await _server.Put(JsonSerializer.Serialize(new { handle = TestServer.Base64UrlOf(TestServer.Handle()), publicKey, blobVersions = new[] { 1 } }));
+
+        Assert.Equal(400, put.Status);
+        Assert.Equal("bad_public_key", put.Error);
+    }
+
+    [Theory]
+    [InlineData]
+    [InlineData(2)]
+    [InlineData(0, 2, 3)]
+    public async Task RegisterWithNoBlobVersionInCommonIsRefused(params int[] blobVersions)
+    {
+        _server.AsSignIn("ann-phone-token");
+
+        var put = await _server.Put(TestServer.Handle(), TestServer.Key(), blobVersions);
+
+        Assert.Equal(409, put.Status);
+        Assert.Equal("no_common_blob_version", put.Error);
+        Assert.Equal("[1]", put.Json.GetProperty("blobVersions").GetRawText());
+        Assert.Empty(_server.Store.Load());
+    }
+
+    [Fact]
+    public async Task RegisterPicksTheHighestBlobVersionBothSidesSpeak()
+    {
+        _server.AsSignIn("ann-phone-token");
+
+        var put = await _server.Put(TestServer.Handle(), TestServer.Key(), 3, 1, 2);
+
+        Assert.Equal(1, put.Json.GetProperty("blobVersion").GetInt32());
+    }
+
+    [Fact]
+    public async Task InfoSaysNotRegisteredOnceASubscriptionIsPastItsSixtyDays()
+    {
+        _server.AsSignIn("ann-phone-token");
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+
+        _server.Time.Now = _server.Time.Now.AddDays(60);
+
+        Assert.Equal("""{"registered":false}""", (await _server.Info()).Json.GetProperty("subscription").GetRawText());
+    }
+}

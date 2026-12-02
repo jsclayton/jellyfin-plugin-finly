@@ -1,0 +1,230 @@
+using Jellyfin.Plugin.Finly.Subscriptions;
+using Microsoft.Extensions.Logging;
+
+namespace Jellyfin.Plugin.Finly.Tests;
+
+/// <summary>The limits, when a subscription goes (PROTOCOL.md § 12.2), the file, and the daily sweep.</summary>
+public sealed class SubscriptionTests : IDisposable
+{
+    private static readonly Guid Ann = Guid.Parse("a0000000-0000-0000-0000-000000000001");
+
+    private readonly TestServer _server = new();
+
+    public void Dispose() => _server.Dispose();
+
+    [Fact]
+    public async Task TwentySixthSignInOfOneUserEndsTheOneRenewedLongestAgo()
+    {
+        for (var i = 1; i <= SubscriptionService.PerUser; i++)
+        {
+            _server.Devices.SignIn(Ann, "device-" + i, i, "token-" + i);
+            _server.AsSignIn("token-" + i);
+            Assert.Equal(200, (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Status);
+            _server.Time.Now = _server.Time.Now.AddMinutes(1);
+        }
+
+        // Device 1 renews, so device 2 is now the one renewed longest ago.
+        _server.AsSignIn("token-1");
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+
+        _server.Devices.SignIn(Ann, "device-26", 26, "token-26");
+        _server.AsSignIn("token-26");
+        Assert.Equal(200, (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Status);
+
+        var stored = _server.Store.Load();
+        Assert.Equal(SubscriptionService.PerUser, stored.Count);
+        Assert.DoesNotContain(stored, s => s.DeviceId == "device-2");
+        Assert.Contains(stored, s => s.DeviceId == "device-1");
+        Assert.Contains(stored, s => s.DeviceId == "device-26");
+    }
+
+    [Fact]
+    public async Task FullServerRefusesANewSubscriptionButRenewsAndReplaces()
+    {
+        // 10,000 live subscriptions, 400 users with 25 each, written once.
+        var now = _server.Time.Now;
+        var others = new List<Subscription>();
+        for (var i = 0; i < SubscriptionService.PerServer; i++)
+        {
+            var user = new Guid((i / SubscriptionService.PerUser) + 1, 0, 0, new byte[8]);
+            var deviceId = "device-" + i;
+            _server.Devices.SignIn(user, deviceId, 1000 + i, "token-" + i);
+            others.Add(new Subscription(user, deviceId, 1000 + i, "handle", TestServer.Key(), 1, now, now));
+        }
+
+        _server.Store.Save(others);
+        _server.Restart();
+
+        // A new sign-in of a user with fewer than 25: the server is full.
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "ann-token");
+        _server.AsSignIn("ann-token");
+        var full = await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+        Assert.Equal(503, full.Status);
+        Assert.Equal("full", full.Error);
+
+        // An existing one renews.
+        _server.AsSignIn("token-0");
+        Assert.Equal(200, (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Status);
+
+        // A user at 25 replaces their own oldest.
+        _server.Devices.SignIn(new Guid(1, 0, 0, new byte[8]), "device-new", 99_999, "token-new");
+        _server.AsSignIn("token-new");
+        Assert.Equal(200, (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Status);
+
+        Assert.Equal(SubscriptionService.PerServer, _server.Subscriptions.Count);
+    }
+
+    [Fact]
+    public async Task FullServerMakesRoomByEndingSubscriptionsWhoseSignInIsGone()
+    {
+        var now = _server.Time.Now;
+        var others = new List<Subscription>();
+        for (var i = 0; i < SubscriptionService.PerServer; i++)
+        {
+            // No device rows: every one of these sign-ins has ended.
+            others.Add(new Subscription(new Guid((i / SubscriptionService.PerUser) + 1, 0, 0, new byte[8]), "device-" + i, 1000 + i, "handle", TestServer.Key(), 1, now, now));
+        }
+
+        _server.Store.Save(others);
+        _server.Restart();
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "ann-token");
+        _server.AsSignIn("ann-token");
+
+        Assert.Equal(200, (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Status);
+        Assert.Equal(1, _server.Subscriptions.Count);
+    }
+
+    [Fact]
+    public async Task PruneEndsASubscriptionWhoseSignInIsGoneOrWhoseRowIdChanged()
+    {
+        _server.Devices.SignIn(Ann, "kept", 1, "t1");
+        _server.Devices.SignIn(Ann, "signed-out", 2, "t2");
+        _server.Devices.SignIn(Ann, "signed-in-again", 3, "t3");
+        foreach (var token in new[] { "t1", "t2", "t3" })
+        {
+            _server.AsSignIn(token);
+            await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+        }
+
+        // A sign-out deletes the row. Signing in again on the same DeviceId makes a row with a new Id.
+        _server.Devices.Rows.RemoveAll(d => d.Id is 2 or 3);
+        _server.Devices.SignIn(Ann, "signed-in-again", 4, "t4");
+
+        var live = _server.Subscriptions.Prune();
+
+        Assert.Equal("kept", Assert.Single(live).DeviceId);
+        Assert.Equal("kept", Assert.Single(_server.Store.Load()).DeviceId);
+    }
+
+    [Fact]
+    public async Task PruneEndsASubscriptionSixtyDaysAfterItsLastRenewal()
+    {
+        _server.Devices.SignIn(Ann, "old", 1, "t1");
+        _server.Devices.SignIn(Ann, "renewed", 2, "t2");
+        _server.AsSignIn("t1");
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+        _server.AsSignIn("t2");
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+
+        _server.Time.Now = _server.Time.Now.AddDays(30);
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+
+        _server.Time.Now = _server.Time.Now.AddDays(30).AddSeconds(-1);
+        Assert.Equal(2, _server.Subscriptions.Prune().Count);
+
+        _server.Time.Now = _server.Time.Now.AddSeconds(1);
+        Assert.Equal("renewed", Assert.Single(_server.Subscriptions.Prune()).DeviceId);
+    }
+
+    [Fact]
+    public void FileIsReplacedWholeAndReadableOnlyByTheServer()
+    {
+        var now = _server.Time.Now;
+        _server.Store.Save(new[] { new Subscription(Ann, "ann-phone", 11, "handle", TestServer.Key(), 1, now, now) });
+
+        Assert.Equal(new[] { SubscriptionStore.FileName }, Directory.GetFiles(_server.Folder).Select(Path.GetFileName));
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(_server.Store.FilePath));
+        }
+
+        var loaded = Assert.Single(_server.Store.Load());
+        Assert.Equal(new Subscription(Ann, "ann-phone", 11, "handle", TestServer.Key(), 1, now, now) with { PublicKey = loaded.PublicKey }, loaded);
+        Assert.Equal(TestServer.Key(), loaded.PublicKey);
+    }
+
+    [Fact]
+    public void MissingFolderIsCreatedAtTheFirstSave()
+    {
+        var folder = Path.Combine(_server.Folder, "not-yet");
+        var store = new SubscriptionStore(() => folder);
+
+        Assert.Empty(store.Load());
+        store.Save(Array.Empty<Subscription>());
+
+        Assert.True(File.Exists(Path.Combine(folder, SubscriptionStore.FileName)));
+    }
+
+    [Fact]
+    public void UnreadableFileStartsEmptyWithoutThrowing()
+    {
+        File.WriteAllText(_server.Store.FilePath, "{ not json");
+        _server.Restart();
+
+        Assert.Equal(0, _server.Subscriptions.Count);
+        Assert.Throws<InvalidDataException>(() => _server.Store.Load());
+    }
+
+    [Fact]
+    public void UninstallDeletesTheFile()
+    {
+        _server.Store.Save(Array.Empty<Subscription>());
+
+        SubscriptionStore.DeleteIn(_server.Folder);
+        SubscriptionStore.DeleteIn(_server.Folder);
+
+        Assert.False(File.Exists(_server.Store.FilePath));
+        Assert.False(Directory.Exists(_server.Folder));
+    }
+
+    [Fact]
+    public void SweepCatchesEverything()
+    {
+        var logger = new ThrowingLogger();
+        using var sweeper = new SubscriptionSweeper(() => throw new MissingMethodException("a Jellyfin member that moved"), logger);
+
+        sweeper.Tick();
+
+        Assert.True(logger.Called);
+    }
+
+    [Fact]
+    public async Task SweepEndsSubscriptionsWhoseSignInIsGone()
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.AsSignIn("t1");
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+        _server.Devices.Rows.Clear();
+
+        using var sweeper = new SubscriptionSweeper(() => _server.Subscriptions.Prune(), new ThrowingLogger());
+        sweeper.Tick();
+
+        Assert.Empty(_server.Store.Load());
+    }
+
+    private sealed class ThrowingLogger : ILogger
+    {
+        public bool Called { get; private set; }
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            Called = true;
+            throw new InvalidOperationException("the logger failed too");
+        }
+    }
+}

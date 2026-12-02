@@ -67,6 +67,42 @@ public class PacingTests
     }
 
     [Fact]
+    public void ClockThatGoesBackADayHoldsAtMostAnHourEvenWhenAskedAgain()
+    {
+        // Two pushes, then the clock goes back a day. The pushes it recorded are in the future.
+        var pacing = new Pacing();
+        pacing.Count(Phone, T0.AddDays(1));
+        pacing.Count(Phone, T0.AddDays(1).AddMinutes(30));
+        var keep = new HashSet<SignInKey> { Phone };
+
+        // Asked at every look, as the batcher asks, the slot doesn't slide: it stays at most an hour away.
+        for (var minutes = 0; minutes <= 60; minutes += 5)
+        {
+            var now = T0.AddMinutes(minutes);
+            pacing.Forget(keep, now);
+            Assert.True(pacing.NextSlot(Phone, now) <= T0.AddMinutes(60));
+        }
+
+        Assert.Equal(T0.AddMinutes(60), pacing.NextSlot(Phone, T0.AddMinutes(60)));
+
+        // A push at that slot is paced from there, as any other.
+        pacing.Count(Phone, T0.AddMinutes(60));
+        Assert.Equal(T0.AddMinutes(80), pacing.NextSlot(Phone, T0.AddMinutes(61)));
+    }
+
+    [Fact]
+    public void ClockThatGoesBackHoldsAtMostAnHourWithoutForget()
+    {
+        var pacing = new Pacing();
+        pacing.Count(Phone, T0.AddDays(1));
+        pacing.Count(Phone, T0.AddDays(1).AddMinutes(30));
+
+        Assert.Equal(T0.AddMinutes(60), pacing.NextSlot(Phone, T0));
+        Assert.Equal(T0.AddMinutes(60), pacing.NextSlot(Phone, T0.AddMinutes(30)));
+        Assert.Equal(T0.AddMinutes(60), pacing.NextSlot(Phone, T0.AddMinutes(60)));
+    }
+
+    [Fact]
     public void ForgetDropsOldPushesAndEndedSignIns()
     {
         var pacing = new Pacing();

@@ -139,7 +139,9 @@ internal sealed class NewsServer : IDisposable
     private readonly TestServer _server = new();
     private int _rows;
 
-    public NewsServer()
+    /// <summary>Initializes a new instance of the <see cref="NewsServer"/> class.</summary>
+    /// <param name="sender">Makes the sender from the plugin's settings. None means a <see cref="RecordingSender"/>.</param>
+    public NewsServer(Func<Configuration.FinlySettings, IBatchSender>? sender = null)
     {
         BaseItem.LibraryManager = Library.Manager;
         BaseItem.LocalizationManager = Stand.For<ILocalizationManager>((m, a) => m.Name == nameof(ILocalizationManager.GetRatingScore)
@@ -160,7 +162,7 @@ internal sealed class NewsServer : IDisposable
             _ => throw new NotSupportedException(m.Name),
         });
 
-        Batcher = new Batcher(_server.Subscriptions, Library.Manager, Users, Sender, _server.Settings, Time, NullLogger<Batcher>.Instance);
+        Batcher = new Batcher(_server.Subscriptions, Library.Manager, Users, sender?.Invoke(_server.Settings) ?? Sender, _server.Settings, Time, NullLogger<Batcher>.Instance);
         Listener = new NewContentListener(Library.Manager, Batcher, Time, Logger);
         Listener.StartAsync(CancellationToken.None).GetAwaiter().GetResult();
 
@@ -223,12 +225,12 @@ internal sealed class NewsServer : IDisposable
         user.MaxParentalRatingScore = Ratings["PG"];
     });
 
-    /// <summary>A sign-in of this user with a subscription.</summary>
-    public Subscription Subscribe(User user, string deviceId)
+    /// <summary>A sign-in of this user with a subscription, to this public key or a placeholder.</summary>
+    public Subscription Subscribe(User user, string deviceId, byte[]? publicKey = null, string? handle = null)
     {
         var row = ++_rows;
         Devices.SignIn(user.Id, deviceId, row, "token-" + row);
-        return Subscriptions.Register(new SignIn(user.Id, deviceId, row), "handle-" + row, TestServer.Key(), 1)!;
+        return Subscriptions.Register(new SignIn(user.Id, deviceId, row), handle ?? "handle-" + row, publicKey ?? TestServer.Key(), 1)!;
     }
 
     public Movie Movie(CollectionFolder library, string? rating = null, string name = "A Movie") =>

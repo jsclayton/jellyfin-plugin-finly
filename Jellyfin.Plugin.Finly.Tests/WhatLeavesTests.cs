@@ -8,7 +8,7 @@ namespace Jellyfin.Plugin.Finly.Tests;
 
 /// <summary>
 /// What leaves the server (PROTOCOL.md § 16.2): new content goes all the way from the library to the wire, and every
-/// request the plugin makes is captured. Only handles and sealed blobs leave, and only to the configured relay.
+/// request the plugin makes is captured. Only handles and sealed blobs leave, and only to the relay.
 /// </summary>
 [Collection(JellyfinStatics.Name)]
 public sealed class WhatLeavesTests : IDisposable
@@ -23,8 +23,7 @@ public sealed class WhatLeavesTests : IDisposable
     public WhatLeavesTests()
     {
         _relay = new FakeRelay(_senderTime);
-        _server = new NewsServer(settings => _sender = new RelaySender(settings, _senderTime, NullLogger<RelaySender>.Instance, _relay));
-        _server.Configuration.Relay = RelayAddress;
+        _server = new NewsServer(settings => _sender = new RelaySender(settings, _senderTime, NullLogger<RelaySender>.Instance, _relay), RelayAddress);
     }
 
     public void Dispose()
@@ -67,7 +66,7 @@ public sealed class WhatLeavesTests : IDisposable
 
         var request = Assert.Single(_relay.Requests);
 
-        // To the configured relay's push route, and nowhere else.
+        // To the relay's push route, and nowhere else.
         Assert.Equal(HttpMethod.Post, request.Method);
         Assert.Equal(new Uri(RelayAddress + "/v1/push"), request.Uri);
         Assert.All(request.Headers, h => Assert.Contains(h, new[] { "Content-Length", "Content-Type", "User-Agent" }));

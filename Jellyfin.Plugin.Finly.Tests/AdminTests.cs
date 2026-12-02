@@ -61,7 +61,7 @@ public sealed class AdminTests : IDisposable
     }
 
     [Fact]
-    public void TheStateIsTheSwitchTheRelayAndACountOnly()
+    public void TheStateIsTheSwitchTheFixedRelayAndACountOnly()
     {
         var state = _server.Admin();
 
@@ -97,7 +97,7 @@ public sealed class AdminTests : IDisposable
         _server.AsSignIn("ann-phone-token");
         await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
 
-        var off = await _server.Admin(false, "https://getfinly.app/apns");
+        var off = await _server.Admin(false);
 
         Assert.Equal(200, off.Status);
         Assert.Equal(
@@ -117,40 +117,28 @@ public sealed class AdminTests : IDisposable
         // The subscription Ann had is still there, in memory and in the file.
         Assert.Equal(Ann, Assert.Single(_server.Store.Load()).UserId);
 
-        var on = await _server.Admin(true, "https://getfinly.app/apns");
+        var on = await _server.Admin(true);
         Assert.True(on.Json.GetProperty("sending").GetBoolean());
         Assert.True((await _server.Info()).Json.GetProperty("enabled").GetBoolean());
         Assert.Equal(200, (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Status);
         Assert.Equal(2, _server.Admin().Json.GetProperty("subscriptions").GetInt32());
     }
 
-    [Fact]
-    public async Task TheRelayIsSavedInNormalForm()
-    {
-        var saved = await _server.Admin(true, " HTTPS://Relay.Example.com:443/apns/ ");
-
-        Assert.Equal("https://relay.example.com/apns", saved.Json.GetProperty("relay").GetString());
-        Assert.Equal("https://relay.example.com/apns", Assert.IsType<PluginConfiguration>(_server.Xml.Saved).Relay);
-        _server.AsSignIn("ann-phone-token");
-        Assert.Equal("https://relay.example.com/apns", (await _server.Info()).Json.GetProperty("relay").GetString());
-    }
-
     [Theory]
-    [InlineData("http://relay.example.com/apns")]
-    [InlineData("https://relay.example.com/apns?x=1")]
-    [InlineData("https://relay.example.com/apns#x")]
-    [InlineData("https://user@relay.example.com/apns")]
-    [InlineData("relay.example.com")]
-    [InlineData("")]
-    public async Task ARelayThatIsNotHttpsIsRefusedAndNothingIsSaved(string relay)
+    [InlineData("""{"enabled":false,"relay":"https://relay.example.com/apns"}""")]
+    [InlineData("""{"enabled":false,"relay":"http://relay.example.com/apns"}""")]
+    [InlineData("""{"enabled":false,"relay":null}""")]
+    public async Task TheRelayCantBeChangedAndASaveThatNamesOneSavesOnlyTheSwitch(string body)
     {
-        var refused = await _server.Admin(false, relay);
+        var saved = await _server.Admin(body);
 
-        Assert.Equal(400, refused.Status);
-        Assert.Equal("bad_relay", refused.Error);
-        Assert.Null(_server.Xml.Saved);
-        Assert.True(_server.Configuration.Enabled);
-        Assert.Equal(PluginConfiguration.DefaultRelay, _server.Configuration.Relay);
+        Assert.Equal(200, saved.Status);
+        Assert.Equal(
+            """{"enabled":false,"sending":false,"relay":"https://getfinly.app/apns","subscriptions":0}""",
+            saved.Json.GetRawText());
+        Assert.False(Assert.IsType<PluginConfiguration>(_server.Xml.Saved).Enabled);
+        _server.AsSignIn("ann-phone-token");
+        Assert.Equal("https://getfinly.app/apns", (await _server.Info()).Json.GetProperty("relay").GetString());
     }
 
     [Theory]
@@ -158,10 +146,10 @@ public sealed class AdminTests : IDisposable
     [InlineData("")]
     [InlineData("[]")]
     [InlineData("""{"relay":"https://getfinly.app/apns"}""")]
-    [InlineData("""{"enabled":true}""")]
-    [InlineData("""{"enabled":"false","relay":"https://getfinly.app/apns"}""")]
-    [InlineData("""{"enabled":0,"relay":"https://getfinly.app/apns"}""")]
-    [InlineData("""{"enabled":true,"relay":null}""")]
+    [InlineData("""{}""")]
+    [InlineData("""{"enabled":"false"}""")]
+    [InlineData("""{"enabled":0}""")]
+    [InlineData("""{"enabled":null}""")]
     public async Task ABadSaveIsRefusedAndNothingIsSaved(string body)
     {
         var refused = await _server.Admin(body);

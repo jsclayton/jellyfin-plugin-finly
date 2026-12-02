@@ -17,14 +17,14 @@ public sealed class RelaySenderTests : IDisposable
     private static readonly Uri PushUri = new("https://relay.example/apns/v1/push");
 
     private readonly QueueTime _time = new();
-    private readonly PluginConfiguration _configuration = new() { Relay = Relay };
+    private readonly PluginConfiguration _configuration = new();
     private readonly FakeRelay _relay;
     private readonly RelaySender _sender;
 
     public RelaySenderTests()
     {
         _relay = new FakeRelay(_time);
-        _sender = new RelaySender(new FinlySettings(() => _configuration), _time, NullLogger<RelaySender>.Instance, _relay);
+        _sender = new RelaySender(new FinlySettings(Relay, () => _configuration), _time, NullLogger<RelaySender>.Instance, _relay);
     }
 
     public void Dispose() => _sender.Dispose();
@@ -374,14 +374,14 @@ public sealed class RelaySenderTests : IDisposable
     }
 
     [Fact]
-    public async Task RelayIsReadFromTheSettingsAtEachBatch()
+    public async Task ThePluginPostsToFinlysRelay()
     {
+        using var sender = new RelaySender(new FinlySettings(() => _configuration), _time, NullLogger<RelaySender>.Instance, _relay);
         var (batch, _) = Batch(1);
-        _configuration.Relay = "https://other-relay.example";
 
-        await Send(batch);
+        await _time.Run(sender.SendAsync(batch, CancellationToken.None), () => _relay.Holding);
 
-        Assert.Equal(new Uri("https://other-relay.example/v1/push"), Assert.Single(_relay.Requests).Uri);
+        Assert.Equal(new Uri("https://getfinly.app/apns/v1/push"), Assert.Single(_relay.Requests).Uri);
     }
 
     [Theory]
@@ -389,15 +389,9 @@ public sealed class RelaySenderTests : IDisposable
     [InlineData("ftp://relay.example")]
     [InlineData("")]
     [InlineData("https://relay.example/apns?x=1")]
-    public async Task RelayThatIsntHttpsGetsNothing(string relay)
+    public void AStandInRelayThatIsntHttpsIsRefused(string relay)
     {
-        var (batch, _) = Batch(2);
-        _configuration.Relay = relay;
-
-        var outcomes = await Send(batch);
-
-        Assert.Empty(_relay.Requests);
-        Assert.All(outcomes, o => Assert.Equal(DeliveryOutcome.NotSent, o));
+        Assert.Throws<ArgumentException>(() => new FinlySettings(relay, () => _configuration));
     }
 
     [Fact]

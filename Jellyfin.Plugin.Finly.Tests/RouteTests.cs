@@ -61,28 +61,27 @@ public sealed class RouteTests : IDisposable
     }
 
     [Fact]
-    public async Task InfoGivesTheRelayInNormalFormAndSaysWhenSendingIsOff()
+    public async Task InfoSaysWhenSendingIsOff()
     {
         _server.AsSignIn("ann-phone-token");
-        _server.Configuration.Relay = "HTTPS://Relay.Example.com:443/apns/";
         _server.Configuration.Enabled = false;
 
         var info = await _server.Info();
 
         Assert.False(info.Json.GetProperty("enabled").GetBoolean());
-        Assert.Equal("https://relay.example.com/apns", info.Json.GetProperty("relay").GetString());
+        Assert.Equal("https://getfinly.app/apns", info.Json.GetProperty("relay").GetString());
     }
 
     [Fact]
-    public async Task InfoSaysSendingIsOffWhenTheRelayIsNotHttps()
+    public async Task InfoGivesTheRelayInNormalForm()
     {
-        _server.AsSignIn("ann-phone-token");
-        _server.Configuration.Relay = "http://relay.example.com/apns";
+        using var server = new TestServer("HTTPS://Relay.Example.com:443/apns/");
+        server.Devices.SignIn(Ann, "ann-phone", 11, "ann-phone-token");
+        server.AsSignIn("ann-phone-token");
 
-        var info = await _server.Info();
+        var info = await server.Info();
 
-        Assert.False(info.Json.GetProperty("enabled").GetBoolean());
-        Assert.Equal(JsonValueKind.Null, info.Json.GetProperty("relay").ValueKind);
+        Assert.Equal("https://relay.example.com/apns", info.Json.GetProperty("relay").GetString());
     }
 
     [Fact]

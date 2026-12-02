@@ -74,23 +74,6 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     };
 
     /// <summary>
-    /// Saves new settings, with the relay in normal form. A relay that isn't <c>https</c> is refused
-    /// (PROTOCOL.md § 11.1).
-    /// </summary>
-    /// <param name="configuration">The new settings.</param>
-    /// <exception cref="ArgumentException">The relay isn't an <c>https</c> address.</exception>
-    public override void UpdateConfiguration(BasePluginConfiguration configuration)
-    {
-        if (configuration is PluginConfiguration finly)
-        {
-            finly.Relay = RelayAddress.Normalize(finly.Relay)
-                ?? throw new ArgumentException("The relay must be an https address, with no query or fragment.", nameof(configuration));
-        }
-
-        base.UpdateConfiguration(configuration);
-    }
-
-    /// <summary>
     /// Retires the plugin and deletes the subscriptions file: removing the plugin removes its data
     /// (PROTOCOL.md § 12.1). Never throws, so a file it can't delete doesn't stop the uninstall.
     /// </summary>

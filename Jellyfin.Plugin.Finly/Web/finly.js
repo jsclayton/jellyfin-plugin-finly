@@ -6,17 +6,13 @@ function countText(count) {
 }
 
 function statusText(state) {
-    if (state.sending) {
-        return 'Sending is on.';
-    }
-
-    return state.enabled ? 'Sending is off: the relay is not usable.' : 'Sending is off.';
+    return state.sending ? 'Sending is on.' : 'Sending is off.';
 }
 
 function show(view, state) {
     view.querySelector('#FinlyCount').textContent = countText(state.subscriptions);
     view.querySelector('#FinlyEnabled').checked = state.enabled;
-    view.querySelector('#FinlyRelay').value = state.relay;
+    view.querySelector('#FinlyRelay').textContent = state.relay;
     view.querySelector('#FinlyStatus').textContent = statusText(state);
 }
 
@@ -41,8 +37,7 @@ function load(view) {
 function save(view) {
     Dashboard.showLoadingMsg();
     var body = {
-        enabled: view.querySelector('#FinlyEnabled').checked,
-        relay: view.querySelector('#FinlyRelay').value
+        enabled: view.querySelector('#FinlyEnabled').checked
     };
 
     return ApiClient.ajax({
@@ -56,11 +51,8 @@ function save(view) {
             show(view, state);
             Dashboard.processPluginConfigurationUpdateResult();
         })
-        .catch(function (response) {
-            var refused = response && response.status === 400;
-            Dashboard.alert(refused
-                ? 'The relay must be an https address, with no query or fragment.'
-                : 'Finly couldn\'t save its settings.');
+        .catch(function () {
+            Dashboard.alert('Finly couldn\'t save its settings.');
         })
         .finally(function () {
             Dashboard.hideLoadingMsg();

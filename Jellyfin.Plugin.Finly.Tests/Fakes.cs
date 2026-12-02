@@ -147,13 +147,15 @@ internal sealed class TestServer : IDisposable
 {
     private readonly string _root = Path.Combine(AppContext.BaseDirectory, "test-data", Guid.NewGuid().ToString("N"));
 
-    public TestServer()
+    /// <summary>Initializes a new instance of the <see cref="TestServer"/> class.</summary>
+    /// <param name="relay">A stand-in relay. None means Finly's relay.</param>
+    public TestServer(string relay = FinlySettings.FinlyRelay)
     {
         Plugin = new Plugin(new TestPaths(_root), Xml, NullLogger<Plugin>.Instance);
         Folder = Plugin.DataFolderPath;
         Directory.CreateDirectory(Folder);
         Store = PluginServiceRegistrator.NewStore(() => Plugin);
-        Settings = PluginServiceRegistrator.NewSettings(() => Plugin);
+        Settings = PluginServiceRegistrator.NewSettings(() => Plugin, relay);
         Subscriptions = NewService();
     }
 
@@ -214,8 +216,8 @@ internal sealed class TestServer : IDisposable
     /// <summary>The dashboard page's save, as an admin sends it.</summary>
     public async Task<Answer> Admin(string body) => Answer.From(await NewAdminController(body).PostState());
 
-    public Task<Answer> Admin(bool enabled, string relay) =>
-        Admin(JsonSerializer.Serialize(new { enabled, relay }));
+    public Task<Answer> Admin(bool enabled) =>
+        Admin(JsonSerializer.Serialize(new { enabled }));
 
     public void Dispose()
     {

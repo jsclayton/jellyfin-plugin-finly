@@ -306,6 +306,33 @@ public sealed class RelaySenderTests : IDisposable
     }
 
     [Fact]
+    public async Task SecondBetweenRequestsHoldsFromOneBatchToTheNext()
+    {
+        var (first, _) = Batch(1);
+        var (second, _) = Batch(1);
+
+        await Send(first);
+        await Send(second);
+
+        Assert.Equal(2, _relay.Requests.Count);
+        Assert.Equal(_relay.Requests[0].At + RelaySender.RequestGap, _relay.Requests[1].At);
+    }
+
+    [Fact]
+    public async Task ClockThatGoesBackBetweenBatchesHoldsTheNextRequestOnlyASecond()
+    {
+        var (first, _) = Batch(1);
+        var (second, _) = Batch(1);
+
+        await Send(first);
+        var back = _relay.Requests[0].At - TimeSpan.FromDays(1);
+        _time.Now = back;
+        await Send(second);
+
+        Assert.Equal(back + RelaySender.RequestGap, _relay.Requests[1].At);
+    }
+
+    [Fact]
     public async Task RequestsStayUnder512KilobytesOfBody()
     {
         // Handles far longer than a relay makes, so the body's cap splits the requests before the pair count does.

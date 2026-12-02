@@ -14,8 +14,8 @@ namespace Jellyfin.Plugin.Finly.Sending;
 /// <remarks>
 /// <para>
 /// The requests go one at a time, at least a second apart, to <c>&lt;relay&gt;/v1/push</c> only: never to an address a
-/// client supplied, and never through a redirect. A pair the relay answers <c>again</c> is sent again after its
-/// <c>retryAfter</c>, first in the next request, at most 3 times.
+/// client supplied, and never through a redirect. The second holds from one batch to the next too. A pair the relay
+/// answers <c>again</c> is sent again after its <c>retryAfter</c>, first in the next request, at most 3 times.
 /// </para>
 /// <para>
 /// It registers no callback. Every failure inside a send settles the pairs it reached and leaves the rest
@@ -61,6 +61,10 @@ public sealed class RelaySender : IBatchSender, IDisposable
     private readonly TimeProvider _time;
     private readonly ILogger<RelaySender> _logger;
     private readonly HttpClient _client;
+
+    // When the last request ended, in this batch or an earlier one: the next starts a second after it. Read and written
+    // only inside SendAsync, which the batcher runs one at a time.
+    private DateTimeOffset? _lastEnded;
 
     /// <summary>Initializes a new instance of the <see cref="RelaySender"/> class.</summary>
     /// <param name="settings">The plugin's settings: the relay it posts to.</param>
@@ -236,11 +240,12 @@ public sealed class RelaySender : IBatchSender, IDisposable
         }
 
         var waiting = new List<Pair>();
-        DateTimeOffset? lastEnded = null;
         var requests = 0;
         while (fresh.Count > 0 || waiting.Count > 0)
         {
-            var start = lastEnded is { } ended ? ended + RequestGap : _time.GetUtcNow();
+            // A second after the last request ended. If the clock has since gone back, a second from now.
+            var now = _time.GetUtcNow();
+            var start = _lastEnded is { } ended ? Earlier(ended, now) + RequestGap : now;
             if (fresh.Count == 0)
             {
                 start = Later(start, waiting.Min(p => p.ReadyAt));
@@ -256,7 +261,8 @@ public sealed class RelaySender : IBatchSender, IDisposable
             }
 
             var (kind, answers, retryAfter) = await PostAsync(endpoint, pairs, cancellationToken).ConfigureAwait(false);
-            lastEnded = _time.GetUtcNow();
+            var lastEnded = _time.GetUtcNow();
+            _lastEnded = lastEnded;
             requests++;
 
             if (kind is ReplyKind.Stop or ReplyKind.Drop)
@@ -292,7 +298,7 @@ public sealed class RelaySender : IBatchSender, IDisposable
                         if (pair.Resends < MaxResends && retryAfter <= LongestRetryAfter)
                         {
                             pair.Resends++;
-                            pair.ReadyAt = lastEnded.Value + retryAfter;
+                            pair.ReadyAt = lastEnded + retryAfter;
                             waiting.Add(pair);
                         }
 
@@ -453,6 +459,8 @@ public sealed class RelaySender : IBatchSender, IDisposable
     }
 
     private static DateTimeOffset Later(DateTimeOffset a, DateTimeOffset b) => a > b ? a : b;
+
+    private static DateTimeOffset Earlier(DateTimeOffset a, DateTimeOffset b) => a < b ? a : b;
 
     /// <summary>One delivery's pair, sealed once and sent as is each time.</summary>
     private sealed class Pair

@@ -35,7 +35,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
 
     /// <summary>The plugin's settings, saved as Jellyfin saves them. Sending is off once the plugin is uninstalled.</summary>
     /// <param name="plugin">Finds the plugin, when the settings are first read.</param>
+    /// <param name="relay">A stand-in relay, for tests. None means Finly's relay.</param>
     /// <returns>The settings.</returns>
-    internal static FinlySettings NewSettings(Func<Plugin> plugin) =>
-        new(() => plugin().Configuration, () => plugin().IsRetired, c => plugin().UpdateConfiguration(c));
+    internal static FinlySettings NewSettings(Func<Plugin> plugin, string relay = FinlySettings.FinlyRelay) =>
+        new(relay, () => plugin().Configuration, () => plugin().IsRetired, c => plugin().UpdateConfiguration(c));
 }

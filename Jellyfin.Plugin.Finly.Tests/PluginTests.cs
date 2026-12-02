@@ -1,3 +1,4 @@
+using System.Xml.Serialization;
 using Jellyfin.Plugin.Finly.Configuration;
 using Jellyfin.Plugin.Finly.Subscriptions;
 using Microsoft.Extensions.Logging;
@@ -26,22 +27,35 @@ public sealed class PluginTests : IDisposable
     }
 
     [Fact]
-    public void SettingsSaveTheRelayInNormalForm()
+    public void ASavedConfigurationWithARelayLoadsAndTheRelayIsIgnored()
     {
-        _plugin.UpdateConfiguration(new PluginConfiguration { Relay = "HTTPS://Relay.Example.com:443/apns/" });
+        // A file saved by an earlier build, which kept a relay the admin could change.
+        const string Saved = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+              <Enabled>false</Enabled>
+              <Relay>https://relay.example.com/apns</Relay>
+            </PluginConfiguration>
+            """;
+        using var reader = new StringReader(Saved);
 
-        Assert.Equal("https://relay.example.com/apns", Assert.IsType<PluginConfiguration>(_xml.Saved).Relay);
-        Assert.Equal("https://relay.example.com/apns", _plugin.Configuration.Relay);
+        var configuration = Assert.IsType<PluginConfiguration>(new XmlSerializer(typeof(PluginConfiguration)).Deserialize(reader));
+
+        Assert.False(configuration.Enabled);
+        var settings = new FinlySettings(() => configuration);
+        Assert.Equal("https://getfinly.app/apns", settings.Relay);
+        Assert.False(settings.Enabled);
     }
 
-    [Theory]
-    [InlineData("http://relay.example.com/apns")]
-    [InlineData("")]
-    [InlineData("https://relay.example.com/apns?key=1")]
-    public void SettingsRefuseARelayThatIsNotHttps(string relay)
+    [Fact]
+    public void SettingsSaveOnlyTheSwitch()
     {
-        Assert.Throws<ArgumentException>(() => _plugin.UpdateConfiguration(new PluginConfiguration { Relay = relay }));
-        Assert.Null(_xml.Saved);
+        _plugin.UpdateConfiguration(new PluginConfiguration { Enabled = false });
+
+        var saved = new StringWriter();
+        new XmlSerializer(typeof(PluginConfiguration)).Serialize(saved, Assert.IsType<PluginConfiguration>(_xml.Saved));
+        Assert.DoesNotContain("Relay", saved.ToString(), StringComparison.Ordinal);
+        Assert.False(_plugin.Configuration.Enabled);
     }
 
     [Fact]

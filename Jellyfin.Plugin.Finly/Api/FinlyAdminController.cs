@@ -10,8 +10,8 @@ namespace Jellyfin.Plugin.Finly.Api;
 
 /// <summary>
 /// The routes behind the plugin's page in Jellyfin's dashboard. Only an admin may call them. They show how many
-/// subscriptions the plugin holds, a count and nothing more, and change the relay and the switch that stops all
-/// sending.
+/// subscriptions the plugin holds, a count and nothing more, and the relay, which is fixed; and they change the switch
+/// that stops all sending.
 /// </summary>
 [Route("Finly/Admin")]
 [Authorize(Policy = Policies.RequiresElevation)]
@@ -35,44 +35,37 @@ public class FinlyAdminController : ControllerBase
     public IActionResult GetState() => State();
 
     /// <summary>
-    /// Saves the switch and the relay, <c>{"enabled": true, "relay": "https://…"}</c>. A relay that isn't
-    /// <c>https</c> is refused, <c>400 bad_relay</c>, and nothing is saved. Subscriptions are kept either way.
+    /// Saves the switch, <c>{"enabled": true}</c>. Any other field is ignored: the relay can't be changed.
+    /// Subscriptions are kept either way.
     /// </summary>
     /// <returns>The page's new state.</returns>
     [HttpPost]
     public async Task<IActionResult> PostState()
     {
         var body = await FinlyController.ReadBody(HttpContext).ConfigureAwait(false);
-        if (body is null || !TryRead(body, out var enabled, out var relay))
+        if (body is null || !TryRead(body, out var enabled))
         {
             return FinlyController.Error(StatusCodes.Status400BadRequest, "bad_request");
         }
 
-        if (!_settings.Save(enabled, relay))
-        {
-            return FinlyController.Error(StatusCodes.Status400BadRequest, "bad_relay");
-        }
-
+        _settings.Save(enabled);
         return State();
     }
 
-    private static bool TryRead(byte[] body, out bool enabled, out string relay)
+    private static bool TryRead(byte[] body, out bool enabled)
     {
         enabled = false;
-        relay = string.Empty;
         try
         {
             using var json = JsonDocument.Parse(body);
             var root = json.RootElement;
             if (root.ValueKind != JsonValueKind.Object
-                || !root.TryGetProperty("enabled", out var e) || (e.ValueKind != JsonValueKind.True && e.ValueKind != JsonValueKind.False)
-                || !root.TryGetProperty("relay", out var r) || r.ValueKind != JsonValueKind.String)
+                || !root.TryGetProperty("enabled", out var e) || (e.ValueKind != JsonValueKind.True && e.ValueKind != JsonValueKind.False))
             {
                 return false;
             }
 
             enabled = e.GetBoolean();
-            relay = r.GetString()!;
             return true;
         }
         catch (JsonException)
@@ -85,7 +78,7 @@ public class FinlyAdminController : ControllerBase
     {
         w.WriteBoolean("enabled", _settings.SwitchOn);
         w.WriteBoolean("sending", _settings.Enabled);
-        w.WriteString("relay", _settings.RelayAsSaved);
+        w.WriteString("relay", _settings.Relay);
         w.WriteNumber("subscriptions", _subscriptions.Count);
     });
 }

@@ -402,13 +402,13 @@ public sealed class BatchTests : IDisposable
     public async Task TheAdminSwitchStopsSendingAndTurnedBackOnSendsToTheSameSubscriptions()
     {
         var annPhone = _server.Subscribe(_server.Person("ann"), "ann-phone");
-        Assert.True(_server.Settings.Save(false, PluginConfiguration.DefaultRelay));
+        _server.Settings.Save(false);
         _server.Add(_server.Movie(_server.Movies, "PG"));
         await _server.Quiet();
         Assert.Empty(_server.Sender.Batches);
         Assert.Equal(1, _server.Subscriptions.Count);
 
-        Assert.True(_server.Settings.Save(true, PluginConfiguration.DefaultRelay));
+        _server.Settings.Save(true);
         var later = _server.Movie(_server.Movies, "PG");
         _server.Add(later);
         await _server.Quiet();

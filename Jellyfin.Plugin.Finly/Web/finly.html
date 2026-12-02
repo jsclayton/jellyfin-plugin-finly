@@ -32,11 +32,11 @@
                             The plugin keeps its subscriptions, so turning it back on resumes.</div>
                     </div>
 
-                    <div class="inputContainer">
-                        <label class="inputLabel inputLabelUnfocused" for="FinlyRelay">Relay</label>
-                        <input id="FinlyRelay" type="url" is="emby-input" required pattern="https://.*" />
-                        <div class="fieldDescription">The relay the plugin sends through. It must be an https
-                            address. The app registers only when this is the relay it uses.</div>
+                    <div class="verticalSection">
+                        <h3 class="sectionTitle">Relay</h3>
+                        <p>Finly's relay, at <span id="FinlyRelay">getfinly.app</span>.</p>
+                        <div class="fieldDescription">The plugin sends only through Finly's relay, the one the app
+                            uses. It can't be changed.</div>
                     </div>
 
                     <p id="FinlyStatus" class="fieldDescription"></p>

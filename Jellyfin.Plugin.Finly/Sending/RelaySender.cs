@@ -8,8 +8,8 @@ using Microsoft.Extensions.Logging;
 namespace Jellyfin.Plugin.Finly.Sending;
 
 /// <summary>
-/// Seals each delivery's message to its subscription's key, and posts the pairs of handle and blob to the relay the
-/// plugin is configured for (PROTOCOL.md § 8 and § 12.6). Nothing else leaves the server.
+/// Seals each delivery's message to its subscription's key, and posts the pairs of handle and blob to Finly's relay,
+/// which is fixed (PROTOCOL.md § 8 and § 12.6). Nothing else leaves the server.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -144,7 +144,7 @@ public sealed class RelaySender : IBatchSender, IDisposable
             return outcomes;
         }
 
-        // Read the relay from the settings at each batch: the admin's address, never one a client supplied.
+        // The relay is fixed in code, never an address a client supplied.
         if (Endpoint(_settings.Relay) is not { } endpoint)
         {
             _logger.LogWarning("Finly has no https relay to send to, so it sent nothing");

@@ -136,13 +136,15 @@ internal sealed class NewsServer : IDisposable
         ["TV-MA"] = 17,
     };
 
-    private readonly TestServer _server = new();
+    private readonly TestServer _server;
     private int _rows;
 
     /// <summary>Initializes a new instance of the <see cref="NewsServer"/> class.</summary>
     /// <param name="sender">Makes the sender from the plugin's settings. None means a <see cref="RecordingSender"/>.</param>
-    public NewsServer(Func<Configuration.FinlySettings, IBatchSender>? sender = null)
+    /// <param name="relay">A stand-in relay. None means Finly's relay.</param>
+    public NewsServer(Func<Configuration.FinlySettings, IBatchSender>? sender = null, string relay = Jellyfin.Plugin.Finly.Configuration.FinlySettings.FinlyRelay)
     {
+        _server = new TestServer(relay);
         BaseItem.LibraryManager = Library.Manager;
         BaseItem.LocalizationManager = Stand.For<ILocalizationManager>((m, a) => m.Name == nameof(ILocalizationManager.GetRatingScore)
             ? (Ratings.TryGetValue((string)a[0]!, out var score) ? new ParentalRatingScore(score, null) : null)

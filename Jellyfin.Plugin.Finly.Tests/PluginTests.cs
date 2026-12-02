@@ -1,7 +1,6 @@
 using Jellyfin.Plugin.Finly.Configuration;
 using Jellyfin.Plugin.Finly.Subscriptions;
-using MediaBrowser.Common.Configuration;
-using MediaBrowser.Model.Serialization;
+using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.Finly.Tests;
 
@@ -10,11 +9,12 @@ public sealed class PluginTests : IDisposable
 {
     private readonly string _root = Path.Combine(AppContext.BaseDirectory, "test-data", Guid.NewGuid().ToString("N"));
     private readonly RecordingXml _xml = new();
+    private readonly RecordingLogger<Plugin> _logger = new();
     private readonly Plugin _plugin;
 
     public PluginTests()
     {
-        _plugin = new Plugin(new Paths(_root), _xml);
+        _plugin = new Plugin(new TestPaths(_root), _xml, _logger);
     }
 
     public void Dispose()
@@ -56,6 +56,18 @@ public sealed class PluginTests : IDisposable
     }
 
     [Fact]
+    public void UninstallingCarriesOnWhenTheFileCannotBeDeleted()
+    {
+        // A folder where the file should be: deleting it as a file fails.
+        Directory.CreateDirectory(Path.Combine(_plugin.DataFolderPath, SubscriptionStore.FileName, "inside"));
+
+        _plugin.OnUninstalling();
+
+        Assert.True(_plugin.IsRetired);
+        Assert.Equal(LogLevel.Error, Assert.Single(_logger.Entries).Level);
+    }
+
+    [Fact]
     public void UninstallingWithNoDataFolderIsFine()
     {
         _plugin.OnUninstalling();
@@ -67,66 +79,5 @@ public sealed class PluginTests : IDisposable
     public void DataFolderIsUnderThePluginsFolderAndNotVersioned()
     {
         Assert.Equal(Path.Combine(_root, "plugins", "Jellyfin.Plugin.Finly"), _plugin.DataFolderPath);
-    }
-
-    private sealed class RecordingXml : IXmlSerializer
-    {
-        public object? Saved { get; private set; }
-
-        public object DeserializeFromStream(Type type, Stream stream) => throw new NotSupportedException();
-
-        public void SerializeToStream(object obj, Stream stream) => throw new NotSupportedException();
-
-        public void SerializeToFile(object obj, string file) => Saved = obj;
-
-        public object DeserializeFromFile(Type type, string file) => Activator.CreateInstance(type)!;
-
-        public object DeserializeFromBytes(Type type, byte[] buffer) => throw new NotSupportedException();
-    }
-
-    private sealed class Paths : IApplicationPaths
-    {
-        public Paths(string root)
-        {
-            ProgramDataPath = root;
-        }
-
-        public string ProgramDataPath { get; }
-
-        public string WebPath => Path.Combine(ProgramDataPath, "web");
-
-        public string ProgramSystemPath => Path.Combine(ProgramDataPath, "system");
-
-        public string DataPath => Path.Combine(ProgramDataPath, "data");
-
-        public string ImageCachePath => Path.Combine(ProgramDataPath, "cache", "images");
-
-        public string PluginsPath => Path.Combine(ProgramDataPath, "plugins");
-
-        public string PluginConfigurationsPath => Path.Combine(PluginsPath, "configurations");
-
-        public string LogDirectoryPath => Path.Combine(ProgramDataPath, "log");
-
-        public string ConfigurationDirectoryPath => Path.Combine(ProgramDataPath, "config");
-
-        public string SystemConfigurationFilePath => Path.Combine(ConfigurationDirectoryPath, "system.xml");
-
-        public string CachePath => Path.Combine(ProgramDataPath, "cache");
-
-        public string TempDirectory => Path.Combine(ProgramDataPath, "temp");
-
-        public string VirtualDataPath => "%AppDataPath%";
-
-        public string TrickplayPath => Path.Combine(DataPath, "trickplay");
-
-        public string BackupPath => Path.Combine(DataPath, "backups");
-
-        public void MakeSanityCheckOrThrow()
-        {
-        }
-
-        public void CreateAndCheckMarker(string path, string markerName, bool recursive = false)
-        {
-        }
     }
 }

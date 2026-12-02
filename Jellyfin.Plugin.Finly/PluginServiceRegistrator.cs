@@ -15,10 +15,22 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
     {
         // Jellyfin creates the plugin after it registers services, so its folder and settings are read when
         // first used, not here.
-        serviceCollection.AddSingleton(new SubscriptionStore(() => Plugin.Current.DataFolderPath));
-        serviceCollection.AddSingleton(new FinlySettings(() => Plugin.Current.Configuration));
+        serviceCollection.AddSingleton(NewStore(() => Plugin.Current));
+        serviceCollection.AddSingleton(NewSettings(() => Plugin.Current));
         serviceCollection.TryAddSingleton(TimeProvider.System);
         serviceCollection.AddSingleton<SubscriptionService>();
         serviceCollection.AddHostedService<SubscriptionSweeper>();
     }
+
+    /// <summary>The subscriptions file, in the plugin's data folder, written only while the plugin is installed.</summary>
+    /// <param name="plugin">Finds the plugin, when the file is first used.</param>
+    /// <returns>The store.</returns>
+    internal static SubscriptionStore NewStore(Func<Plugin> plugin) =>
+        new(() => plugin().DataFolderPath, () => plugin().IsRetired);
+
+    /// <summary>The plugin's settings. Sending is off once the plugin is uninstalled.</summary>
+    /// <param name="plugin">Finds the plugin, when the settings are first read.</param>
+    /// <returns>The settings.</returns>
+    internal static FinlySettings NewSettings(Func<Plugin> plugin) =>
+        new(() => plugin().Configuration, () => plugin().IsRetired);
 }

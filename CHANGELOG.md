@@ -6,4 +6,4 @@
 
 - The plugin loads on Jellyfin 10.11.9 and later, and on 12.
 - The Finly app can ask the plugin what it speaks (`GET /Finly/Info`), and register, renew and remove a sign-in's subscription (`PUT` and `DELETE /Finly/v1/Subscription`), always as that sign-in: never with an API key, and never for another sign-in.
-- Subscriptions are kept in one file in the plugin's data folder, and end when their sign-in ends, after 60 days without renewal, or when a person registers more than 25. A server holds at most 10,000. Uninstalling the plugin deletes the file. Nothing is sent yet.
+- Subscriptions are kept in one file in the plugin's data folder, and end when their sign-in ends, after 60 days without renewal, or when a person registers more than 25. A server holds at most 10,000. Uninstalling the plugin deletes the file, and from then until the server restarts, the plugin says sending is off and writes nothing. Nothing is sent yet.

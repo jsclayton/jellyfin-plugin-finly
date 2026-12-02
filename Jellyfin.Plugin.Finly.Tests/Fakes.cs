@@ -8,15 +8,18 @@ using Jellyfin.Database.Implementations.Entities.Security;
 using Jellyfin.Plugin.Finly.Api;
 using Jellyfin.Plugin.Finly.Configuration;
 using Jellyfin.Plugin.Finly.Subscriptions;
+using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Devices;
 using MediaBrowser.Controller.Net;
 using MediaBrowser.Model.Devices;
 using MediaBrowser.Model.Dto;
 using Jellyfin.Data.Events;
 using MediaBrowser.Model.Querying;
+using MediaBrowser.Model.Serialization;
 using MediaBrowser.Model.Session;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Jellyfin.Plugin.Finly.Tests;
@@ -100,16 +103,27 @@ internal sealed class FakeAuthorizationContext : IAuthorizationContext
     public Task<AuthorizationInfo> GetAuthorizationInfo(HttpRequest requestContext) => Task.FromResult(Info);
 }
 
-/// <summary>A server with the plugin: its device rows, its clock, its data folder and its routes.</summary>
+/// <summary>
+/// A server with the plugin: its device rows, its clock, its data folder and its routes. The store and the
+/// settings are wired to the plugin as Jellyfin wires them.
+/// </summary>
 internal sealed class TestServer : IDisposable
 {
+    private readonly string _root = Path.Combine(AppContext.BaseDirectory, "test-data", Guid.NewGuid().ToString("N"));
+
     public TestServer()
     {
-        Folder = Path.Combine(AppContext.BaseDirectory, "test-data", Guid.NewGuid().ToString("N"));
+        Plugin = new Plugin(new TestPaths(_root), new RecordingXml(), NullLogger<Plugin>.Instance);
+        Folder = Plugin.DataFolderPath;
         Directory.CreateDirectory(Folder);
-        Store = new SubscriptionStore(() => Folder);
+        Store = PluginServiceRegistrator.NewStore(() => Plugin);
+        Settings = PluginServiceRegistrator.NewSettings(() => Plugin);
         Subscriptions = NewService();
     }
+
+    public Plugin Plugin { get; }
+
+    public FinlySettings Settings { get; }
 
     public FakeDeviceManager Devices { get; } = new();
 
@@ -117,7 +131,7 @@ internal sealed class TestServer : IDisposable
 
     public FakeAuthorizationContext Authorization { get; } = new();
 
-    public PluginConfiguration Configuration { get; } = new();
+    public PluginConfiguration Configuration => Plugin.Configuration;
 
     public string Folder { get; }
 
@@ -157,9 +171,14 @@ internal sealed class TestServer : IDisposable
 
     public void Dispose()
     {
+        if (!Directory.Exists(_root))
+        {
+            return;
+        }
+
         try
         {
-            Directory.Delete(Folder, true);
+            Directory.Delete(_root, true);
         }
         catch (IOException)
         {
@@ -186,7 +205,7 @@ internal sealed class TestServer : IDisposable
             http.Request.ContentType = "application/json";
         }
 
-        return new FinlyController(Subscriptions, Devices, Authorization, new FinlySettings(() => Configuration))
+        return new FinlyController(Subscriptions, Devices, Authorization, Settings)
         {
             ControllerContext = new ControllerContext { HttpContext = http },
         };
@@ -208,4 +227,81 @@ internal sealed record Answer(int Status, JsonElement? Body)
     public string? Error => Body?.TryGetProperty("error", out var e) == true ? e.GetString() : null;
 
     public JsonElement Json => Body ?? throw new InvalidOperationException("no body");
+}
+
+/// <summary>Jellyfin's XML serializer: keeps the settings it is asked to save, and reads new ones.</summary>
+internal sealed class RecordingXml : IXmlSerializer
+{
+    public object? Saved { get; private set; }
+
+    public object DeserializeFromStream(Type type, Stream stream) => throw new NotSupportedException();
+
+    public void SerializeToStream(object obj, Stream stream) => throw new NotSupportedException();
+
+    public void SerializeToFile(object obj, string file) => Saved = obj;
+
+    public object DeserializeFromFile(Type type, string file) => Activator.CreateInstance(type)!;
+
+    public object DeserializeFromBytes(Type type, byte[] buffer) => throw new NotSupportedException();
+}
+
+/// <summary>Jellyfin's paths, all under one folder.</summary>
+internal sealed class TestPaths : IApplicationPaths
+{
+    public TestPaths(string root)
+    {
+        ProgramDataPath = root;
+    }
+
+    public string ProgramDataPath { get; }
+
+    public string WebPath => Path.Combine(ProgramDataPath, "web");
+
+    public string ProgramSystemPath => Path.Combine(ProgramDataPath, "system");
+
+    public string DataPath => Path.Combine(ProgramDataPath, "data");
+
+    public string ImageCachePath => Path.Combine(ProgramDataPath, "cache", "images");
+
+    public string PluginsPath => Path.Combine(ProgramDataPath, "plugins");
+
+    public string PluginConfigurationsPath => Path.Combine(PluginsPath, "configurations");
+
+    public string LogDirectoryPath => Path.Combine(ProgramDataPath, "log");
+
+    public string ConfigurationDirectoryPath => Path.Combine(ProgramDataPath, "config");
+
+    public string SystemConfigurationFilePath => Path.Combine(ConfigurationDirectoryPath, "system.xml");
+
+    public string CachePath => Path.Combine(ProgramDataPath, "cache");
+
+    public string TempDirectory => Path.Combine(ProgramDataPath, "temp");
+
+    public string VirtualDataPath => "%AppDataPath%";
+
+    public string TrickplayPath => Path.Combine(DataPath, "trickplay");
+
+    public string BackupPath => Path.Combine(DataPath, "backups");
+
+    public void MakeSanityCheckOrThrow()
+    {
+    }
+
+    public void CreateAndCheckMarker(string path, string markerName, bool recursive = false)
+    {
+    }
+}
+
+/// <summary>A logger that keeps what it is given.</summary>
+internal sealed class RecordingLogger<T> : ILogger<T>
+{
+    public List<(LogLevel Level, string Message, Exception? Exception)> Entries { get; } = new();
+
+    public IDisposable? BeginScope<TState>(TState state)
+        where TState : notnull => null;
+
+    public bool IsEnabled(LogLevel logLevel) => true;
+
+    public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+        Entries.Add((logLevel, formatter(state, exception), exception));
 }

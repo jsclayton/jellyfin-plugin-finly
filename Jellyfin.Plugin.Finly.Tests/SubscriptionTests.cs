@@ -95,6 +95,40 @@ public sealed class SubscriptionTests : IDisposable
     }
 
     [Fact]
+    public async Task FullServerChecksEverySignInAtMostOnceAnHourWhenItRefuses()
+    {
+        var now = _server.Time.Now;
+        var others = new List<Subscription>();
+        for (var i = 0; i < SubscriptionService.PerServer; i++)
+        {
+            var user = new Guid((i / SubscriptionService.PerUser) + 1, 0, 0, new byte[8]);
+            _server.Devices.SignIn(user, "device-" + i, 1000 + i, "token-" + i);
+            others.Add(new Subscription(user, "device-" + i, 1000 + i, "handle", TestServer.Key(), 1, now, now));
+        }
+
+        _server.Store.Save(others);
+        _server.Restart();
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "ann-token");
+        _server.AsSignIn("ann-token");
+        int RowChecks() => _server.Devices.Queries.Count(q => q.UserId.HasValue);
+
+        // The first refusal checks every sign-in: each is still there.
+        Assert.Equal("full", (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Error);
+        Assert.Equal(SubscriptionService.PerServer, RowChecks());
+
+        // Every other sign-in ends. Within the hour, a refusal doesn't check them again.
+        _server.Devices.Rows.RemoveAll(d => d.Id != 1);
+        _server.Time.Now = now + SubscriptionService.FullServerPruneInterval - TimeSpan.FromSeconds(1);
+        Assert.Equal("full", (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Error);
+        Assert.Equal(SubscriptionService.PerServer, RowChecks());
+
+        // An hour after the last check, it checks again, and makes room.
+        _server.Time.Now = now + SubscriptionService.FullServerPruneInterval;
+        Assert.Equal(200, (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Status);
+        Assert.Equal(1, _server.Subscriptions.Count);
+    }
+
+    [Fact]
     public async Task PruneEndsASubscriptionWhoseSignInIsGoneOrWhoseRowIdChanged()
     {
         _server.Devices.SignIn(Ann, "kept", 1, "t1");
@@ -154,6 +188,34 @@ public sealed class SubscriptionTests : IDisposable
     }
 
     [Fact]
+    public void NewFileLeftByACrashIsIgnoredAndReplaced()
+    {
+        var now = _server.Time.Now;
+        var phone = new Subscription(Ann, "ann-phone", 11, "handle", TestServer.Key(), 1, now, now);
+        _server.Store.Save(new[] { phone });
+
+        // A crash mid-save leaves half a new file, readable by everyone.
+        var leftover = _server.Store.FilePath + ".new";
+        File.WriteAllText(leftover, "{ half a fi");
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(leftover, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+        }
+
+        Assert.Equal("ann-phone", Assert.Single(_server.Store.Load()).DeviceId);
+
+        _server.Store.Save(new[] { phone, phone with { DeviceId = "ann-ipad", DeviceRowId = 12 } });
+
+        Assert.Equal(new[] { SubscriptionStore.FileName }, Directory.GetFiles(_server.Folder).Select(Path.GetFileName));
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(_server.Store.FilePath));
+        }
+
+        Assert.Equal(2, _server.Store.Load().Count);
+    }
+
+    [Fact]
     public void MissingFolderIsCreatedAtTheFirstSave()
     {
         var folder = Path.Combine(_server.Folder, "not-yet");
@@ -173,6 +235,82 @@ public sealed class SubscriptionTests : IDisposable
 
         Assert.Equal(0, _server.Subscriptions.Count);
         Assert.Throws<InvalidDataException>(() => _server.Store.Load());
+    }
+
+    [Fact]
+    public async Task FileThatCannotBeReadForAMomentIsNeitherWipedNorForgotten()
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.AsSignIn("t1");
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+        _server.Restart();
+
+        // Another process holds the file: every call fails, and nothing is written over it.
+        using (new FileStream(_server.Store.FilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            await Assert.ThrowsAsync<IOException>(() => _server.Info());
+            await Assert.ThrowsAsync<IOException>(() => _server.Put(TestServer.Handle(), TestServer.Key(), 1));
+            Assert.Throws<IOException>(() => _server.Subscriptions.Prune());
+        }
+
+        // The next call reads it.
+        Assert.True((await _server.Info()).Json.GetProperty("subscription").GetProperty("registered").GetBoolean());
+        Assert.Equal("ann-phone", Assert.Single(_server.Store.Load()).DeviceId);
+    }
+
+    [Fact]
+    public async Task NothingIsWrittenAfterThePluginIsUninstalled()
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.Devices.SignIn(Ann, "ann-ipad", 2, "t2");
+        foreach (var token in new[] { "t1", "t2" })
+        {
+            _server.AsSignIn(token);
+            Assert.Equal(200, (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Status);
+        }
+
+        _server.Plugin.OnUninstalling();
+        Assert.False(Directory.Exists(_server.Folder));
+
+        // Jellyfin runs the plugin until the server restarts. Sending is off, and no subscription is left.
+        _server.AsSignIn("t1");
+        var info = await _server.Info();
+        Assert.False(info.Json.GetProperty("enabled").GetBoolean());
+        Assert.Equal("""{"registered":false}""", info.Json.GetProperty("subscription").GetRawText());
+
+        var put = await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+        Assert.Equal(503, put.Status);
+        Assert.Equal("disabled", put.Error);
+
+        _server.AsSignIn("t2");
+        Assert.Equal(204, (await _server.Delete()).Status);
+
+        _server.Devices.Rows.RemoveAll(d => d.Id == 2);
+        Assert.Empty(_server.Subscriptions.Prune());
+        using (var sweeper = new SubscriptionSweeper(() => _server.Subscriptions.Prune(), new ThrowingLogger()))
+        {
+            sweeper.Tick();
+        }
+
+        // A change that reaches the service or the store some other way writes nothing either.
+        Assert.Null(_server.Subscriptions.Register(new SignIn(Ann, "ann-phone", 1), "handle", TestServer.Key(), 1));
+        _server.Store.Save(new[] { new Subscription(Ann, "ann-phone", 1, "handle", TestServer.Key(), 1, _server.Time.Now, _server.Time.Now) });
+        Assert.Empty(_server.Store.Load());
+
+        Assert.Equal(0, _server.Subscriptions.Count);
+        Assert.False(Directory.Exists(_server.Folder));
+    }
+
+    [Fact]
+    public void SaveThatRacesTheUninstallLeavesNoFile()
+    {
+        // Not yet uninstalled when the save starts; uninstalled by the time the file is in place.
+        var checks = 0;
+        var store = new SubscriptionStore(() => _server.Folder, () => ++checks > 1);
+
+        store.Save(Array.Empty<Subscription>());
+
+        Assert.False(Directory.Exists(_server.Folder));
     }
 
     [Fact]

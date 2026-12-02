@@ -125,7 +125,8 @@ public class FinlyController : ControllerBase
         var subscription = _subscriptions.Register(signIn, handleText, publicKey, common);
         if (subscription is null)
         {
-            return Error(StatusCodes.Status503ServiceUnavailable, "full");
+            // The server is full, or the plugin was uninstalled since the check above.
+            return Error(StatusCodes.Status503ServiceUnavailable, _settings.Enabled ? "full" : "disabled");
         }
 
         return Json(StatusCodes.Status200OK, w => WriteSubscription(w, subscription));

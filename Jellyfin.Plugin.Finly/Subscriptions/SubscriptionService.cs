@@ -16,12 +16,19 @@ public sealed class SubscriptionService
     /// <summary>The most subscriptions one server may hold (PROTOCOL.md § 14).</summary>
     public const int PerServer = 10_000;
 
+    /// <summary>
+    /// How long a full server waits between checks of every sign-in when it refuses a register. The check
+    /// asks Jellyfin about each subscription's device row, under the lock, so it is costly at this size.
+    /// </summary>
+    public static readonly TimeSpan FullServerPruneInterval = TimeSpan.FromHours(1);
+
     private readonly SubscriptionStore _store;
     private readonly IDeviceManager _devices;
     private readonly TimeProvider _time;
     private readonly ILogger<SubscriptionService> _logger;
     private readonly Lock _lock = new();
     private List<Subscription>? _subscriptions;
+    private DateTimeOffset? _lastPrune;
 
     /// <summary>Initializes a new instance of the <see cref="SubscriptionService"/> class.</summary>
     /// <param name="store">The subscriptions file.</param>
@@ -52,16 +59,24 @@ public sealed class SubscriptionService
     {
         get
         {
+            if (_store.IsRetired)
+            {
+                // The plugin was uninstalled: forget every subscription. The store writes nothing from now on.
+                _subscriptions?.Clear();
+                return _subscriptions ??= new List<Subscription>();
+            }
+
             if (_subscriptions is null)
             {
                 try
                 {
                     _subscriptions = _store.Load().ToList();
                 }
-                catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException)
+                catch (InvalidDataException e)
                 {
-                    // Start empty: each app registers again at its next daily info check. The next
-                    // change replaces the file.
+                    // A file this plugin can't read (bad JSON, a later version) starts empty: each app registers
+                    // again at its next daily info check, and the next change replaces the file. An I/O error
+                    // isn't caught: the list stays unread, and the next call tries again.
                     _logger.LogWarning("Finly couldn't read its subscriptions file, so it starts with none: {Reason}", e.Message);
                     _subscriptions = new List<Subscription>();
                 }
@@ -93,11 +108,19 @@ public sealed class SubscriptionService
     /// <param name="handle">The handle, already checked.</param>
     /// <param name="publicKey">The public key, already checked.</param>
     /// <param name="blobVersion">The blob version chosen.</param>
-    /// <returns>The subscription as stored, or <c>null</c> when the server holds <see cref="PerServer"/> already.</returns>
+    /// <returns>
+    /// The subscription as stored, or <c>null</c> when the server holds <see cref="PerServer"/> already or the
+    /// plugin has been uninstalled.
+    /// </returns>
     public Subscription? Register(SignIn signIn, string handle, byte[] publicKey, int blobVersion)
     {
         lock (_lock)
         {
+            if (_store.IsRetired)
+            {
+                return null;
+            }
+
             var now = _time.GetUtcNow();
             var subscriptions = Subscriptions;
             subscriptions.RemoveAll(s => s.HasExpired(now));
@@ -124,8 +147,13 @@ public sealed class SubscriptionService
             }
             else if (subscriptions.Count >= PerServer)
             {
-                // Make room from sign-ins that have ended before refusing.
-                PruneLocked(now);
+                // Make room from sign-ins that have ended before refusing, at most once an hour. Expired
+                // subscriptions are gone already, and the daily sweep still checks every sign-in.
+                if (_lastPrune is not { } last || (now - last).Duration() >= FullServerPruneInterval)
+                {
+                    PruneLocked(now);
+                }
+
                 if (subscriptions.Count >= PerServer)
                 {
                     return null;
@@ -169,6 +197,7 @@ public sealed class SubscriptionService
     private void PruneLocked(DateTimeOffset now)
     {
         var subscriptions = Subscriptions;
+        _lastPrune = now;
         var removed = subscriptions.RemoveAll(s => s.HasExpired(now) || !SignInExists(s));
         if (removed > 0)
         {

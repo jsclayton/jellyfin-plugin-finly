@@ -4,6 +4,7 @@ using MediaBrowser.Common.Configuration;
 using MediaBrowser.Common.Plugins;
 using MediaBrowser.Model.Plugins;
 using MediaBrowser.Model.Serialization;
+using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.Finly;
 
@@ -26,20 +27,31 @@ public class Plugin : BasePlugin<PluginConfiguration>
 
     private static Plugin? _instance;
 
+    private readonly ILogger<Plugin> _logger;
+    private volatile bool _isRetired;
+
     /// <summary>
     /// Initializes a new instance of the <see cref="Plugin"/> class.
     /// </summary>
     /// <param name="applicationPaths">Jellyfin's paths.</param>
     /// <param name="xmlSerializer">Jellyfin's XML serializer, for the configuration file.</param>
-    public Plugin(IApplicationPaths applicationPaths, IXmlSerializer xmlSerializer)
+    /// <param name="logger">The logger.</param>
+    public Plugin(IApplicationPaths applicationPaths, IXmlSerializer xmlSerializer, ILogger<Plugin> logger)
         : base(applicationPaths, xmlSerializer)
     {
+        _logger = logger;
         _instance = this;
     }
 
     /// <summary>Gets the plugin Jellyfin created.</summary>
     /// <exception cref="InvalidOperationException">Jellyfin hasn't created it yet.</exception>
     public static Plugin Current => _instance ?? throw new InvalidOperationException("The Finly plugin hasn't been created yet.");
+
+    /// <summary>
+    /// Gets a value indicating whether the plugin has been uninstalled. Jellyfin keeps running it until the
+    /// server restarts; from the moment it is uninstalled, it sends nothing and writes no subscription.
+    /// </summary>
+    public bool IsRetired => _isRetired;
 
     /// <inheritdoc />
     public override string Name => PluginName;
@@ -67,10 +79,26 @@ public class Plugin : BasePlugin<PluginConfiguration>
         base.UpdateConfiguration(configuration);
     }
 
-    /// <summary>Deletes the subscriptions file: removing the plugin removes its data (PROTOCOL.md § 12.1).</summary>
+    /// <summary>
+    /// Retires the plugin and deletes the subscriptions file: removing the plugin removes its data
+    /// (PROTOCOL.md § 12.1). Never throws, so a file it can't delete doesn't stop the uninstall.
+    /// </summary>
+    /// <remarks>
+    /// Jellyfin removes the plugin's install folder, but the plugin keeps running until the server restarts.
+    /// Retiring it first means no route, sweep or send in that time writes the subscriptions back.
+    /// </remarks>
     public override void OnUninstalling()
     {
-        SubscriptionStore.DeleteIn(DataFolderPath);
+        _isRetired = true;
+        try
+        {
+            SubscriptionStore.DeleteIn(DataFolderPath);
+        }
+        catch (Exception e)
+        {
+            _logger.LogError(e, "Finly couldn't delete its subscriptions file while being uninstalled");
+        }
+
         base.OnUninstalling();
     }
 }

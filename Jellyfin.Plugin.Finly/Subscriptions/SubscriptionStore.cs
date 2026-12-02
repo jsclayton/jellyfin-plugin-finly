@@ -6,7 +6,12 @@ namespace Jellyfin.Plugin.Finly.Subscriptions;
 /// <summary>
 /// The plugin's subscriptions file, in its data folder. Every save writes a new file and moves it
 /// over the old one, so a crash leaves either the old file or the new one. Its contents are never logged.
+/// Once the plugin is uninstalled, the store is retired: it reads no subscriptions and writes none.
 /// </summary>
+/// <remarks>
+/// The rename isn't fsynced on its folder: .NET can't open a folder to flush it. After a power loss the
+/// old file may come back, and each app registers again at its next daily check.
+/// </remarks>
 public sealed class SubscriptionStore
 {
     /// <summary>The file's name in the plugin's data folder.</summary>
@@ -17,16 +22,22 @@ public sealed class SubscriptionStore
     private static readonly JsonSerializerOptions Options = new() { WriteIndented = false };
 
     private readonly Func<string> _folder;
+    private readonly Func<bool> _isRetired;
 
     /// <summary>Initializes a new instance of the <see cref="SubscriptionStore"/> class.</summary>
     /// <param name="folder">The plugin's data folder, read at the first load or save.</param>
-    public SubscriptionStore(Func<string> folder)
+    /// <param name="isRetired">Whether the plugin has been uninstalled. None means it never is.</param>
+    public SubscriptionStore(Func<string> folder, Func<bool>? isRetired = null)
     {
         _folder = folder;
+        _isRetired = isRetired ?? (() => false);
     }
 
     /// <summary>Gets the file's full path.</summary>
     public string FilePath => Path.Combine(_folder(), FileName);
+
+    /// <summary>Gets a value indicating whether the plugin has been uninstalled, so nothing is read or written.</summary>
+    public bool IsRetired => _isRetired();
 
     /// <summary>Deletes the subscriptions file in a data folder, if there is one.</summary>
     /// <param name="folder">The plugin's data folder.</param>
@@ -46,11 +57,18 @@ public sealed class SubscriptionStore
         }
     }
 
-    /// <summary>Reads the file. A missing file is no subscriptions.</summary>
+    /// <summary>Reads the file. A missing file, or a retired store, is no subscriptions.</summary>
     /// <returns>The subscriptions.</returns>
     /// <exception cref="InvalidDataException">The file isn't one this plugin can read.</exception>
+    /// <exception cref="IOException">The file couldn't be read now.</exception>
+    /// <exception cref="UnauthorizedAccessException">The server may not read the file.</exception>
     public IReadOnlyList<Subscription> Load()
     {
+        if (IsRetired)
+        {
+            return Array.Empty<Subscription>();
+        }
+
         var path = FilePath;
         if (!File.Exists(path))
         {
@@ -89,10 +107,15 @@ public sealed class SubscriptionStore
         return subscriptions;
     }
 
-    /// <summary>Replaces the file with these subscriptions, atomically.</summary>
+    /// <summary>Replaces the file with these subscriptions, atomically. A retired store writes nothing.</summary>
     /// <param name="subscriptions">Every subscription.</param>
     public void Save(IEnumerable<Subscription> subscriptions)
     {
+        if (IsRetired)
+        {
+            return;
+        }
+
         var path = FilePath;
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var file = new FileModel
@@ -127,6 +150,12 @@ public sealed class SubscriptionStore
         }
 
         File.Move(temporary, path, overwrite: true);
+
+        // The plugin was uninstalled during this save, possibly after it deleted the file: delete it again.
+        if (IsRetired)
+        {
+            DeleteIn(Path.GetDirectoryName(path)!);
+        }
     }
 
     private sealed class FileModel

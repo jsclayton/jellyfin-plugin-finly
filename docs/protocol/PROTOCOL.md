@@ -632,7 +632,7 @@ A dropped blob loses only a hint. The app's own background refresh still finds t
 
 ## 13. The app
 
-- **The app contacts the relay only when a sign-in needs a handle.** It calls `challenge`, `attest` or `mint` only when at least one sign-in on the device has new-content notifications on **and** its server's `info` (§ 11.1) lists protocol 1. Otherwise it sends the relay nothing: not at launch, not at sign-in, not when the APNs token changes, and not to renew. So it asks `info` first, and mints after. When the last such sign-in goes (the switch off, a sign-out, the sign-in removed, or its plugin gone), it stops renewing, and contacts the relay again only when one qualifies again.
+- **The app contacts the relay only when a sign-in needs a handle.** It calls `challenge`, `attest` or `mint` only when at least one sign-in on the device has new-content notifications on **and** its server's `info` (§ 11.1) lists protocol 1 **and** says `enabled: true`. A server whose admin has turned sending off counts for nothing. Otherwise it sends the relay nothing: not at launch, not at sign-in, not when the APNs token changes, and not to renew. So it asks `info` first, and mints after. When the last such sign-in goes (the switch off, a sign-out, the sign-in removed, its plugin gone, or its admin turning sending off), it stops renewing, and contacts the relay again only when one qualifies again.
 - **One App Attest key per install.** The app makes it at its first mint, not before. It keeps its key ID, the sealed attested key, and the attestation's receipt (unused for now; it lets a later relay ask Apple for the fraud metric).
 - **One X25519 key pair per subscription,** made when the subscription is created and kept through renewals. The private key (32 bytes, `rawRepresentation`) is a keychain generic-password item with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, so a push can open it while the phone is locked, and a restored phone registers again. It is deleted when the subscription is removed.
 - **Handles:** one per sign-in, minted together. Every attest and mint asks for 20 (§ 6.4), and the app keeps the ones it needs and discards the rest. Renewed at **20 days**, when the APNs token changes, and before any register after `info` said `registered: false`, each only while the first rule above holds. An old handle is never sent to a plugin again.
@@ -743,7 +743,7 @@ The relay keeps no counters. Cloudflare's WAF rate limiting rule for the zone do
 
 ### 16.3 The app
 
-- **It sends the relay** its APNs token and App Attest objects at a mint, always asking for 20 handles, and nothing else. It mints only when a sign-in has new-content notifications on and its server's plugin lists the protocol (§ 13). Otherwise it sends the relay nothing.
+- **It sends the relay** its APNs token and App Attest objects at a mint, always asking for 20 handles, and nothing else. It mints only when a sign-in has new-content notifications on and its server's plugin lists the protocol with sending on (§ 13). Otherwise it sends the relay nothing.
 - **It sends the plugin** handles and a public key, over a sign-in it already has. It sends the APNs token nowhere but the relay.
 
 ## 17. Test vectors

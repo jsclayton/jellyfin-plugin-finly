@@ -1,4 +1,5 @@
 using Jellyfin.Plugin.Finly.Configuration;
+using Jellyfin.Plugin.Finly.Sending;
 using Jellyfin.Plugin.Finly.Subscriptions;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Plugins;
@@ -20,6 +21,9 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.TryAddSingleton(TimeProvider.System);
         serviceCollection.AddSingleton<SubscriptionService>();
         serviceCollection.AddHostedService<SubscriptionSweeper>();
+        serviceCollection.AddSingleton<IBatchSender, UnsentBatchSender>();
+        serviceCollection.AddSingleton<Batcher>();
+        serviceCollection.AddHostedService<NewContentListener>();
     }
 
     /// <summary>The subscriptions file, in the plugin's data folder, written only while the plugin is installed.</summary>

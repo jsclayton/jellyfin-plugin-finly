@@ -24,12 +24,48 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Jellyfin.Plugin.Finly.Tests;
 
-/// <summary>A clock the test moves by hand.</summary>
+/// <summary>A clock the test moves by hand. Its timer never fires by itself: it records when it is due.</summary>
 internal sealed class ManualTime : TimeProvider
 {
     public DateTimeOffset Now { get; set; } = new(2026, 12, 1, 19, 1, 40, TimeSpan.Zero);
 
+    /// <summary>Gets the last timer made.</summary>
+    public ManualTimer? Timer { get; private set; }
+
     public override DateTimeOffset GetUtcNow() => Now;
+
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+    {
+        Timer = new ManualTimer(this);
+        Timer.Change(dueTime, period);
+        return Timer;
+    }
+}
+
+/// <summary>A timer that records when it is due, and fires only when a test says so.</summary>
+internal sealed class ManualTimer : ITimer
+{
+    private readonly ManualTime _time;
+
+    public ManualTimer(ManualTime time)
+    {
+        _time = time;
+    }
+
+    /// <summary>Gets when it is due, or <c>null</c> when it is stopped.</summary>
+    public DateTimeOffset? DueAt { get; private set; }
+
+    public bool Change(TimeSpan dueTime, TimeSpan period)
+    {
+        DueAt = dueTime == Timeout.InfiniteTimeSpan ? null : _time.Now + dueTime;
+        return true;
+    }
+
+    public void Dispose()
+    {
+    }
+
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }
 
 /// <summary>Jellyfin's device rows, held in a list and queried as Jellyfin's own device manager does.</summary>

@@ -52,8 +52,8 @@ public sealed class Pacing
 
     /// <summary>
     /// When the subscription may next be sent a push: <paramref name="now"/> or earlier when it may be now.
-    /// A push recorded later than <paramref name="now"/> (the clock went back) counts as made now, so a clock
-    /// change holds a subscription for at most an hour.
+    /// A push recorded later than <paramref name="now"/> (the clock went back) is moved to now, and stays there,
+    /// so a clock change holds a subscription for at most an hour.
     /// </summary>
     /// <param name="key">The subscription's sign-in.</param>
     /// <param name="now">The time now.</param>
@@ -65,7 +65,8 @@ public sealed class Pacing
             return now;
         }
 
-        var recent = times.Select(t => t > now ? now : t).Where(t => t > now - Window).ToList();
+        ClampToNow(times, now);
+        var recent = times.Where(t => t > now - Window).ToList();
         var slot = now;
         if (recent.Count > 0)
         {
@@ -88,6 +89,7 @@ public sealed class Pacing
         foreach (var key in _pushes.Keys.ToList())
         {
             var times = _pushes[key];
+            ClampToNow(times, now);
             times.RemoveAll(t => t <= now - Window);
             if (times.Count == 0 || !keep.Contains(key))
             {
@@ -97,4 +99,19 @@ public sealed class Pacing
     }
 
     private static DateTimeOffset Later(DateTimeOffset a, DateTimeOffset b) => a > b ? a : b;
+
+    /// <summary>
+    /// Moves every push recorded after <paramref name="now"/> to <paramref name="now"/>. Kept where it was, it would
+    /// count as made now at every look, and the slot would slide forward until the clock caught up.
+    /// </summary>
+    private static void ClampToNow(List<DateTimeOffset> times, DateTimeOffset now)
+    {
+        for (var i = 0; i < times.Count; i++)
+        {
+            if (times[i] > now)
+            {
+                times[i] = now;
+            }
+        }
+    }
 }

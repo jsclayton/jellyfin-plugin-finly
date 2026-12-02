@@ -23,6 +23,9 @@
     <PackageReference Include="Jellyfin.Model" Version="10.11.9">
       <ExcludeAssets>runtime</ExcludeAssets>
     </PackageReference>
+    <!-- X25519, HKDF and ChaCha20-Poly1305 for the blob's HPKE (PROTOCOL.md § 9). MIT licence. Shipped with the
+         plugin: it is in the justfile's assemblies list. -->
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
   </ItemGroup>
 
   <ItemGroup>

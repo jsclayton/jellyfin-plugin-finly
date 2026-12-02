@@ -10,7 +10,7 @@ image := "assets/plugin-image.png"
 
 # The assemblies the plugin ships. Everything else in the build output is Jellyfin's own,
 # and must load from the server, not from the plugin's folder.
-assemblies := "Jellyfin.Plugin.Finly.dll"
+assemblies := "Jellyfin.Plugin.Finly.dll BouncyCastle.Cryptography.dll"
 
 default:
     @just --list

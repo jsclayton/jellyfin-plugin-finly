@@ -38,11 +38,3 @@ public interface IBatchSender
     /// <returns>One outcome per delivery, in the batch's order.</returns>
     Task<IReadOnlyList<DeliveryOutcome>> SendAsync(IReadOnlyList<Delivery> batch, CancellationToken cancellationToken);
 }
-
-/// <summary>The sender until sealing and sending are built: it sends nothing, so every titles list is kept.</summary>
-public sealed class UnsentBatchSender : IBatchSender
-{
-    /// <inheritdoc />
-    public Task<IReadOnlyList<DeliveryOutcome>> SendAsync(IReadOnlyList<Delivery> batch, CancellationToken cancellationToken) =>
-        Task.FromResult<IReadOnlyList<DeliveryOutcome>>(batch.Select(_ => DeliveryOutcome.NotSent).ToArray());
-}

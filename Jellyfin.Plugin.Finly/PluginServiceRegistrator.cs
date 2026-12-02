@@ -21,7 +21,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.TryAddSingleton(TimeProvider.System);
         serviceCollection.AddSingleton<SubscriptionService>();
         serviceCollection.AddHostedService<SubscriptionSweeper>();
-        serviceCollection.AddSingleton<IBatchSender, UnsentBatchSender>();
+        serviceCollection.AddSingleton<IBatchSender, RelaySender>();
         serviceCollection.AddSingleton<Batcher>();
         serviceCollection.AddHostedService<NewContentListener>();
     }

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# Start a throwaway Jellyfin server in Docker with the packaged plugin, and check that its log
-# says the plugin loaded. Removes the container and its folders afterwards.
+# Start a throwaway Jellyfin server in Docker with the packaged plugin, and check that:
+#   - its log says the plugin loaded;
+#   - the server finishes starting ("Startup complete") with no [ERR] line that names the plugin;
+#   - the plugin's routes answer: GET /Finly/Info with no sign-in is 401 (a 404 means they never registered).
+# Removes the container and its folders afterwards.
 #
 #   scripts/load-check.sh <image, such as jellyfin/jellyfin:10.11.9@sha256:...>
 #
@@ -35,16 +38,20 @@ cp -R "$stage/." "$work/config/plugins/$(basename "$stage")/"
 echo "Starting $image with $name $version"
 docker run -d --name "$container" -v "$work/config:/config" -v "$work/cache:/cache" "$image" >/dev/null
 
-# Jellyfin logs "Loaded plugin: <name> <version>" for each plugin it creates, before startup completes.
+# Jellyfin logs "Loaded plugin: <name> <version>" for each plugin it creates, then "Startup complete"
+# once every service, the plugin's among them, has started.
 loaded="Loaded plugin: $name $version"
+fail() {
+    echo "error: $image: $1. Its log:" >&2
+    docker logs "$container" 2>&1 | grep -iE -A12 "finly|\[ERR\]|exception" >&2 || docker logs "$container" 2>&1 | tail -50 >&2
+    exit 1
+}
+
+started=false
 for _ in $(seq 1 90); do
     log=$(docker logs "$container" 2>&1)
-    if grep -qF "$loaded" <<<"$log"; then
-        grep -F "$loaded" <<<"$log"
-        echo "ok: $image loaded $name $version"
-        exit 0
-    fi
     if grep -q "Startup complete" <<<"$log"; then
+        started=true
         break
     fi
     if [[ $(docker inspect -f '{{.State.Running}}' "$container") != true ]]; then
@@ -53,6 +60,15 @@ for _ in $(seq 1 90); do
     sleep 2
 done
 
-echo "error: $image did not log '$loaded'. Its log:" >&2
-docker logs "$container" 2>&1 | grep -iE -A12 "finly|\[ERR\]|exception" >&2 || docker logs "$container" 2>&1 | tail -50 >&2
-exit 1
+grep -qF "$loaded" <<<"$log" || fail "did not log '$loaded'"
+grep -F "$loaded" <<<"$log"
+[[ $started == true ]] || fail "did not log 'Startup complete'"
+if grep -E '\[ERR\].*(Finly|Jellyfin\.Plugin\.Finly)' <<<"$log" >&2; then
+    fail "logged an error that names the plugin"
+fi
+
+status=$(docker exec "$container" curl -s -o /dev/null -w '%{http_code}' http://localhost:8096/Finly/Info || true)
+[[ $status == 401 ]] || fail "GET /Finly/Info with no sign-in answered '$status', not 401"
+echo "ok: GET /Finly/Info with no sign-in answered 401"
+
+echo "ok: $image loaded $name $version and started"

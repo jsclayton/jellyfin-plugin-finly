@@ -12,9 +12,15 @@ namespace Jellyfin.Plugin.Finly.Sending;
 /// BouncyCastle's X25519, HMAC, HKDF and ChaCha20-Poly1305, because BouncyCastle's C# library has no HPKE.
 /// </summary>
 /// <remarks>
-/// The plugin only seals: it never holds a long-lived private key, only one ephemeral X25519 key per seal, which it
-/// clears afterwards. Opening exists in the tests, which check every step against RFC 9180 § A.2.1 and the protocol's
-/// own vectors.
+/// <para>
+/// The plugin only seals: it never holds a long-lived private key, only one ephemeral X25519 key per seal. After each
+/// seal it clears the plugin's own copies of the secrets: the ephemeral key, the X25519 output, the shared secret, the
+/// key schedule's secret, the AEAD key and the base nonce. BouncyCastle keeps copies of its own in the objects it
+/// builds from them, which the garbage collector frees and managed code can't clear.
+/// </para>
+/// <para>
+/// Opening exists in the tests, which check every step against RFC 9180 § A.2.1 and the protocol's own vectors.
+/// </para>
 /// </remarks>
 internal static class Hpke
 {
@@ -250,7 +256,7 @@ internal static class Hpke
             return sealedBytes;
         }
 
-        /// <summary>Clears the secrets.</summary>
+        /// <summary>Clears the plugin's own copies of the secrets.</summary>
         public void Clear()
         {
             CryptographicOperations.ZeroMemory(SharedSecret);

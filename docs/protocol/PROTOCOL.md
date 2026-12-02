@@ -37,7 +37,7 @@ app ──info, register, remove───▶ plugin         (over the person's o
 plugin ──push {handle, blob}×n─▶ relay ──▶ Apple ──▶ the device (a background push)
 ```
 
-1. **Mint.** The app asks the relay for a challenge, proves with App Attest that it is a real copy of a listed app, and sends its APNs token. The relay answers with handles: the token, the app ID, the APNs environment and an expiry, sealed under the relay's own key. The relay stores nothing.
+1. **Mint.** Only when a sign-in on the device needs a handle (§ 13), the app asks the relay for a challenge, proves with App Attest that it is a real copy of a listed app, and sends its APNs token. The relay answers with handles: the token, the app ID, the APNs environment and an expiry, sealed under the relay's own key. The relay stores nothing.
 2. **Register.** For each sign-in with new-content notifications on, on a server whose plugin answers `info`, the app makes an X25519 key pair and sends the plugin `{handle, public key}`. The plugin files it under that sign-in's user and device.
 3. **Send.** When new content goes quiet, the plugin works out who may see it, encrypts a small message to each subscription's public key, and posts one batch of `{handle, blob}` pairs to the relay.
 4. **Forward.** The relay opens each handle, sends one background push per APNs token, answers each pair, and forgets the request.
@@ -239,6 +239,9 @@ POST <base>/v1/challenge
 
 It answers anyone. It costs a request from the daily quota and nothing else (§ 14).
 
+- **The body** is at most 4 KB (`413 too_large`). A body that isn't empty must be a JSON object, else `400 bad_request`.
+- **An empty body still sends `Content-Type: application/json`** (§ 6.1). Without it, the answer is `405 method_not_allowed`.
+
 ### 6.3 `attest`: a new App Attest key, and its first handles
 
 The app makes an App Attest key, gets a challenge, builds client data (§ 6.4), and calls `attestKey(keyId, clientDataHash: SHA-256(clientData))`.
@@ -263,21 +266,21 @@ POST <base>/v1/attest
 1. The body is at most 16 KB, and the three fields are strings.
 2. Client data parses and passes § 6.4. Its challenge opens and is in date.
 3. **The attestation**, as Apple's [Validating apps that connect to your server](https://developer.apple.com/documentation/devicecheck/validating-apps-that-connect-to-your-server) says, with `clientDataHash = SHA-256(UTF-8 of clientData)`:
-   1. `x5c` holds exactly two certificates. The intermediate is signed by Apple's App Attestation Root CA, which the relay pins in its code and never takes from a request. The leaf is signed by the intermediate. Names chain, both are in date at the relay's clock, the intermediate is a CA, and the leaf's key is P-256.
+   1. `x5c` holds exactly two certificates. The intermediate is signed by Apple's App Attestation Root CA, which the relay pins in its code and never takes from a request. The leaf is signed by the intermediate. Names chain, both are in date at the relay's clock, the intermediate is a CA, and the leaf's key is P-256. A critical extension the relay doesn't know, in either certificate, refuses it ([RFC 5280 § 4.2](https://www.rfc-editor.org/rfc/rfc5280#section-4.2)).
    2. `nonce = SHA-256(authData ‖ clientDataHash)` equals the leaf's extension `1.2.840.113635.100.8.2`, read strictly as `30 24 a1 22 04 20 ‖ nonce`.
    3. `SHA-256(leaf public point)` equals `keyId`.
    4. `rpIdHash` equals `SHA-256` of a listed app ID. The relay tries each, so the request doesn't name its app.
    5. The counter is 0.
    6. The AAGUID is `appattestdevelop` (development) or `appattest` followed by seven `0x00` bytes (production). Development is refused unless allowed (§ 18).
    7. The credential ID equals `keyId`, and the COSE key in `authData` equals the leaf's key.
-   8. The validation category, from the extensions map after the COSE key when present, is allowed (§ 18). Apple's values: `2` TestFlight, `3` development signing, `4` App Store, `5` enterprise or ad hoc; `0` and `7` to `9` are invalid. The map may follow the key without the extension-data flag set: read whatever follows the key as one CBOR item.
+   8. The validation category, from the extensions map after the COSE key when present, is allowed (§ 18). Apple's values: `2` TestFlight, `3` development signing, `4` App Store, `5` enterprise or ad hoc; `0` and `7` to `9` are invalid. The map may follow the key without the extension-data flag set: read whatever follows the key as one CBOR item. The map's key is the text string `apple_validation_category_01`, and its value is a byte string of 4 bytes, the category as a little-endian `u32`. A map without that key counts as no category (`0`), which `ALLOW_NO_CATEGORY` governs, as does no map at all. A map that isn't one CBOR map, a value that isn't 4 bytes, or a category outside 1 to 255 or one of Apple's invalid values fails this step.
 4. The relay seals the attested key (§ 4) and `handles` handles (§ 5) from client data's token and environment.
 
-A failed check in step 3 answers `401 attestation_invalid` with `step` set to one of `x5c`, `nonce`, `keyId`, `rpIdHash`, `counter`, `aaguid`, `credentialId`, `coseKey`, `category`. An unlisted app or a refused environment or category is `403 app_not_allowed`.
+A failed check in step 3 answers `401 attestation_invalid` with `step` set to one of `x5c`, `nonce`, `keyId`, `rpIdHash`, `counter`, `aaguid`, `credentialId`, `coseKey`, `category`. An unlisted app or a refused environment or category is `403 app_not_allowed`. So an `rpIdHash` that matches no listed app is `403 app_not_allowed`, and step `rpIdHash` means only that `authData` is too short to hold one.
 
 ### 6.4 Client data
 
-The app signs client data with App Attest, so the token and environment inside it can't be changed or swapped. It is a JSON object, sent as a string, and the relay hashes **the exact string it receives**: it never re-serialises it. It verifies first, then parses.
+The app signs client data with App Attest, so the token and environment inside it can't be changed or swapped. It is a JSON object, sent as a string, and the relay hashes **the exact string it receives**: it never re-serialises it. It parses the string only to read its fields. (The order of the checks differs by route: `attest` reads client data first, to open its challenge, § 6.3; `mint` verifies the assertion first, § 6.5.)
 
 ```json
 {"v":1,"challenge":"<the challenge string>","apnsToken":"<lowercase hex>","apnsEnvironment":"production","handles":20}
@@ -514,7 +517,7 @@ GET /Finly/Info
 - **This route is never versioned**, so any app can ask any plugin. Later versions only add fields.
 - `protocols`: the route versions this plugin serves (`/Finly/v<N>/…`).
 - `enabled`: `false` when the server's admin has turned sending off. The app then doesn't register.
-- `relay`: the relay base the plugin posts to, in **normal form**: `https`, the scheme and host in lowercase, no default port, no trailing slash, no query or fragment. The plugin refuses to save any relay that isn't `https`. **The app registers only when this equals, in the same normal form, the relay it mints from.** A handle opens only at the relay that sealed it, so a plugin pointed elsewhere would answer `gone` to every push and delete the subscription.
+- `relay`: the relay base the plugin posts to, in **normal form**: `https`, the scheme and host in lowercase, no default port, no trailing slash, no query or fragment. **The plugin's relay is fixed at Finly's relay**, `https://getfinly.app/apns`, and `relay` reports it: no setting changes it, and the admin page shows it as information only. A handle opens only at the relay that sealed it, so a fixed relay is the only one that could send anything. **The app still registers only when this equals, in the same normal form, the relay it mints from**, so a later plugin or app that names another relay never registers a handle it can't use.
 - A server without the plugin answers `404`. The app then polls, as before.
 
 ### 11.2 `register`: create or renew this sign-in's subscription
@@ -609,7 +612,7 @@ A subscription gets **at most 2 pushes in any 60 minutes, at least 20 minutes ap
 ### 12.6 Sending a batch
 
 1. For each subscription to send: build its message (§ 10) from its pending titles, in the order they were first added. `firstAddedAt` is the earliest add among them, `sealedAt` is now. Seal it (§ 9) to the subscription's key.
-2. Put the pairs in requests of up to 100 pairs and at most 512 KB of body, and send the requests **one at a time**, to the configured relay only. Pairs waiting to be sent again go first in the next request, in their order. The plugin never posts to an address a client supplied, and never follows a redirect. Timeout: 60 seconds.
+2. Put the pairs in requests of up to 100 pairs and at most 512 KB of body, and send the requests **one at a time**, to Finly's relay only (§ 11.1). Pairs waiting to be sent again go first in the next request, in their order. The plugin never posts to an address a client supplied, and never follows a redirect. Timeout: 60 seconds.
 3. **Pace the requests:** start each at least 1 second after the previous one ended, and wait at least 1 second where `retryAfter` is 0. That keeps a plugin under the relay's per-address limit (§ 14.2).
 4. For each answer:
    - `accepted`: clear the subscription's pending titles, and count the push for pacing.
@@ -629,9 +632,10 @@ A dropped blob loses only a hint. The app's own background refresh still finds t
 
 ## 13. The app
 
-- **One App Attest key per install.** The app keeps its key ID, the sealed attested key, and the attestation's receipt (unused for now; it lets a later relay ask Apple for the fraud metric).
+- **The app contacts the relay only when a sign-in needs a handle.** It calls `challenge`, `attest` or `mint` only when at least one sign-in on the device has new-content notifications on **and** its server's `info` (§ 11.1) lists protocol 1. Otherwise it sends the relay nothing: not at launch, not at sign-in, not when the APNs token changes, and not to renew. So it asks `info` first, and mints after. When the last such sign-in goes (the switch off, a sign-out, the sign-in removed, or its plugin gone), it stops renewing, and contacts the relay again only when one qualifies again.
+- **One App Attest key per install.** The app makes it at its first mint, not before. It keeps its key ID, the sealed attested key, and the attestation's receipt (unused for now; it lets a later relay ask Apple for the fraud metric).
 - **One X25519 key pair per subscription,** made when the subscription is created and kept through renewals. The private key (32 bytes, `rawRepresentation`) is a keychain generic-password item with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, so a push can open it while the phone is locked, and a restored phone registers again. It is deleted when the subscription is removed.
-- **Handles:** one per sign-in, minted together. Every attest and mint asks for 20 (§ 6.4), and the app keeps the ones it needs and discards the rest. Renewed at **20 days**, when the APNs token changes, and before any register after `info` said `registered: false`. An old handle is never sent to a plugin again.
+- **Handles:** one per sign-in, minted together. Every attest and mint asks for 20 (§ 6.4), and the app keeps the ones it needs and discards the rest. Renewed at **20 days**, when the APNs token changes, and before any register after `info` said `registered: false`, each only while the first rule above holds. An old handle is never sent to a plugin again.
 - **Register** each sign-in after each mint, when its person has new-content notifications on, its server's `info` lists protocol 1 and `enabled: true`, and its `relay`, in normal form (§ 11.1), equals the app's own relay in the same form. § 11.2's table says what the app does with each answer.
 - **Remove** when the switch goes off, at sign-out, and when the sign-in is removed. At sign-out, send `DELETE` **before** Jellyfin's `POST /Sessions/Logout`, while the token is still valid. If the `DELETE` fails, the device-row check ends the subscription at the next send.
 - **Check `info`** at most once a day per sign-in, when the app already talks to that server. If the plugin has dropped the subscription (`gone`, a lost file, a rotation), mint and register again.
@@ -652,7 +656,7 @@ A dropped blob loses only a hint. The app's own background refresh still finds t
 | Previous seal secret held | 35 days after a rotation | The handle life plus 5 days |
 | Handles per attest or mint | 1 to 20; Finly's app always asks for 20 | One per sign-in; a fixed count hides how many |
 | Client data | 2 KB | |
-| Request bodies | `attest` 16 KB, `mint` 4 KB, `push` 512 KB | An attestation is about 6 KB, about 4 KB of it the receipt. 100 pairs of 3,000-byte blobs are about 420 KB |
+| Request bodies | `challenge` 4 KB, `attest` 16 KB, `mint` 4 KB, `push` 512 KB | An attestation is about 6 KB, about 4 KB of it the receipt. 100 pairs of 3,000-byte blobs are about 420 KB |
 | Pairs per push request | 100 | About 80 KB of JSON with v1 blobs |
 | Pairs opened per push request (`MAX_OPEN`) | 100 (configurable) | The CPU to open 100 handles likely fits Workers Free's 10 ms; to measure when the relay is built, and lower if it doesn't |
 | Send window per push request (`SEND_BUDGET`) | 48 on Workers Free (configurable) | 50 subrequests per invocation on Free, less two spare. Up to 10,000 on Paid |
@@ -722,7 +726,7 @@ The relay keeps no counters. Cloudflare's WAF rate limiting rule for the zone do
 - **It doesn't learn how many sign-ins a phone has.** Every mint from Finly's app asks for 20 handles (§ 6.4), whatever the phone uses.
 - **The most sensitive thing it could learn.** At each push, the relay opens the handle and sees the phone's APNs token, in a request from the posting server's address: the connection's source IP, often a home's. If it logged them, it could build a map of which servers each phone uses, and how often each server adds content. The relay is built never to keep or log either, and that promise is the only protection. The relay receives no server ID: the app knows which server a push came from by which of its keys opens the blob. Oblivious HTTP ([RFC 9458](https://www.rfc-editor.org/rfc/rfc9458)), with a separate relay in front, is a possible later step that would hide the server's address from this relay. It is named here as a possibility, not a promise.
 - **It keeps nothing.** No storage of any kind: no KV, D1, Durable Objects, R2, Cache API or Analytics Engine binding. Every value it needs later, it seals and hands back.
-- **It logs nothing** about a token, a handle, a blob or an address. It writes nothing per request to the console. An error answers a code and never echoes the request. Its Wrangler file turns Cloudflare's logs off: `observability.enabled: false` with `logs.invocation_logs: false` and `traces.enabled: false`, `logpush: false`, no `tail_consumers`, `workers_dev: false`, `preview_urls: false`. A live tail (`wrangler tail`) by someone with access to the account can still watch requests while it runs; nothing is stored.
+- **It logs nothing** about a token, a handle, a blob or an address. It writes nothing per request to the console. An error answers a code and never echoes the request. Its Wrangler file turns Cloudflare's logs off: `observability.enabled: false` with `logs.enabled: false`, `logs.invocation_logs: false`, `traces.enabled: false` and `issues.enabled: false`; `logpush: false`; no `tail_consumers` and no `streaming_tail_consumers`; `workers_dev: false`, `preview_urls: false`. A live tail (`wrangler tail`) by someone with access to the account can still watch requests while it runs; nothing is stored.
 - **What Cloudflare keeps.** Cloudflare's analytics keep a sample of the requests to the relay's path for up to 31 days, with each request's address, path and user agent, and Security Events record each request the rate limit blocks. Neither holds a request's body, so neither holds a token, a handle or a blob.
 - **It doesn't say which sign-ins share a phone.** The relay's answers never say which sign-ins share a phone (§ 8.3). Failures that come together for every subscription on one phone, such as a `410` once the app is deleted, could let a plugin guess it over time.
 - **Its route fails closed** at the daily limit, so a request is never passed through to another Worker on the same hostname.
@@ -734,12 +738,12 @@ The relay keeps no counters. Cloudflare's WAF rate limiting rule for the zone do
 ### 16.2 The plugin
 
 - **It stores** § 12.1's fields, and nothing else. The device row ID is Jellyfin's own internal number for the sign-in, and the blob version is a format number: neither says anything more about a person.
-- **It sends** only push requests, to the one relay it is configured for: handles and blobs. No diagnostics, no analytics, no crash reports, no other address. Its `User-Agent` names the plugin and nothing about the server.
+- **It sends** only push requests, to Finly's relay alone (§ 11.1): handles and blobs. No diagnostics, no analytics, no crash reports, no other address. Its `User-Agent` names the plugin and nothing about the server.
 - **The relay learns** from one request how many subscriptions a burst reaches on that server. Apple learns nothing it doesn't already: a background push to a device.
 
 ### 16.3 The app
 
-- **It sends the relay** its APNs token and App Attest objects at a mint, always asking for 20 handles, and nothing else.
+- **It sends the relay** its APNs token and App Attest objects at a mint, always asking for 20 handles, and nothing else. It mints only when a sign-in has new-content notifications on and its server's plugin lists the protocol (§ 13). Otherwise it sends the relay nothing.
 - **It sends the plugin** handles and a public key, over a sign-in it already has. It sends the APNs token nowhere but the relay.
 
 ## 17. Test vectors
@@ -778,14 +782,22 @@ The CryptoKit and .NET HPKE implementations used to design this protocol each op
 | `APP_IDS` | variable | The app IDs it mints and pushes for, `TEAMID.bundle.id`, comma-separated |
 | `SEAL_KEY_CURRENT` | secret | `<key ID>:<base64 secret>`, at least 32 random bytes |
 | `SEAL_KEY_PREVIOUS` | secret, optional | The same, during a rotation (§ 2.1) |
-| `APNS_KEY` | secret | The APNs `.p8` (PKCS#8), its base64 body |
-| `APNS_KEY_ID`, `APNS_TEAM_ID` | variables | The key's ID, and the team it belongs to |
-| `ALLOW_DEVELOPMENT` | variable | `true` accepts App Attest's development environment and validation category 3. Off for a store build's instance once its development is done |
-| `ALLOWED_CATEGORIES` | variable | Validation categories accepted. Default `2,4` (TestFlight, App Store), plus `3` with `ALLOW_DEVELOPMENT`. `5` (enterprise, ad hoc) is never in Finly's |
-| `ALLOW_NO_CATEGORY` | variable | `true` accepts an attestation with no extensions map (older iOS versions). Default `true` |
+| `APNS_KEY` | secret | The APNs `.p8` (PKCS#8), its base64 body. Line breaks and other white space are ignored, so a wrapped body works |
+| `APNS_KEY_ID`, `APNS_TEAM_ID` | variables | The key's ID, and the team it belongs to. Each is 10 characters, uppercase letters and digits |
+| `ALLOW_DEVELOPMENT` | variable | `true` accepts App Attest's development environment and validation category 3. Default `false`. Off for a store build's instance once its development is done |
+| `ALLOWED_CATEGORIES` | variable | Validation categories accepted, comma-separated: each an integer from 1 to 255, never `0` or `7` to `9`. Default `2,4` (TestFlight, App Store), plus `3` with `ALLOW_DEVELOPMENT`. `5` (enterprise, ad hoc) is never in Finly's |
+| `ALLOW_NO_CATEGORY` | variable | `true` accepts an attestation with no validation category (older iOS versions; § 6.3, step 3.8). Default `true` |
 | `SEND_BUDGET` | variable | The send window: pairs sent per request (§ 8.3). Default 48 (Workers Free). Raise it on Paid |
 | `MAX_OPEN` | variable | Pairs opened per request (§ 8.3). Default 100. Lower it if 100 doesn't fit the CPU limit |
-| `BASE_PATH` | variable | The mount. Finly's is `/apns` |
+| `BASE_PATH` | variable | The mount: `/` and a segment, repeated, with no trailing slash. Unset, the relay serves at the root. Finly's is `/apns` |
+
+**How the settings read:**
+
+- **A flag** (`ALLOW_DEVELOPMENT`, `ALLOW_NO_CATEGORY`) is exactly `true` or `false`. Any other value fails the check below.
+- **A count** (`SEND_BUDGET`, `MAX_OPEN`) is a positive integer, written without a sign or leading zeros.
+- **A variable is read as text.** A Wrangler `vars` entry written as a JSON number or boolean (`48`, `true`) reads as its text (`"48"`, `"true"`), the same as the string.
+- **`ALLOWED_CATEGORIES` and `ALLOW_DEVELOPMENT` are independent.** Listing `3` accepts category 3 on its own, with `ALLOW_DEVELOPMENT` off. `ALLOW_DEVELOPMENT` governs two things: App Attest's development environment (the AAGUID, § 6.3 step 3.6), which nothing else accepts, and category 3, which it adds to the list.
+- **A request outside `BASE_PATH`** answers `404 not_found` (§ 6.1). At `push`, that is never read as `gone`: the plugin keeps its subscriptions (§ 12.6).
 
 Only the account's owner sets the secrets. Whoever can deploy the relay holds the APNs key and the seal secrets.
 
@@ -794,6 +806,7 @@ Only the account's owner sets the secrets. Whoever can deploy the relay holds th
 - `SEAL_KEY_CURRENT` is present, and each seal key has a key ID from 1 to 255 and a secret of at least 32 bytes.
 - `SEAL_KEY_PREVIOUS`, when present, has a key ID different from the current one, or the same key ID **and** the same secret (the middle step of a two-step rotation, § 2.1). The same key ID with a different secret is refused: the relay couldn't tell which secret opens a value.
 - `APP_IDS` isn't empty, and each entry is `PREFIX.bundle.id` whose prefix is `APNS_TEAM_ID`. An APNs key pushes only to its own team's apps: Apple would answer every push for another team's app `TopicDisallowed`, which is `again` forever. An app whose App ID prefix isn't its Team ID (an old app's legacy prefix) is therefore not supported by this relay: App Attest's `rpIdHash` uses the prefix, and the relay has no way to know which team a legacy prefix belongs to.
-- `APNS_KEY` parses as a P-256 key, and `SEND_BUDGET` and `MAX_OPEN` are positive integers.
+- `APNS_KEY` parses as a P-256 key, `APNS_KEY_ID` and `APNS_TEAM_ID` have their form, and `SEND_BUDGET` and `MAX_OPEN` are positive integers.
+- Each flag is `true` or `false`, `ALLOWED_CATEGORIES` has its form, and `BASE_PATH` has its form.
 
 Removing an app from `APP_IDS` ends every subscription for it, on every server, at the first push (§ 2.2).

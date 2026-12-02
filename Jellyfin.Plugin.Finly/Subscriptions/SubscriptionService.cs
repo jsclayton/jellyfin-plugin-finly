@@ -181,6 +181,22 @@ public sealed class SubscriptionService
     }
 
     /// <summary>
+    /// Deletes this subscription, as it was handed out, when the relay answers <c>gone</c> (PROTOCOL.md § 12.2, 3).
+    /// If its sign-in has renewed since, the renewed one has a new handle and is kept.
+    /// </summary>
+    /// <param name="subscription">The subscription, as <see cref="Prune"/> returned it.</param>
+    public void Delete(Subscription subscription)
+    {
+        lock (_lock)
+        {
+            if (Subscriptions.RemoveAll(s => ReferenceEquals(s, subscription)) > 0)
+            {
+                _store.Save(Subscriptions);
+            }
+        }
+    }
+
+    /// <summary>
     /// Ends every subscription whose sign-in is gone from the server, or that is past its 60 days
     /// (PROTOCOL.md § 12.2, 2 and 4). Runs before every send, and once a day.
     /// </summary>

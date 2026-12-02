@@ -195,6 +195,8 @@ internal sealed class NewsServer : IDisposable
 
     public Configuration.PluginConfiguration Configuration => _server.Configuration;
 
+    public Configuration.FinlySettings Settings => _server.Settings;
+
     public CollectionFolder Movies { get; }
 
     public CollectionFolder Shows { get; }

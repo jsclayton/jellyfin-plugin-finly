@@ -1,5 +1,6 @@
 using Jellyfin.Data;
 using Jellyfin.Database.Implementations.Enums;
+using Jellyfin.Plugin.Finly.Configuration;
 using Jellyfin.Plugin.Finly.Sending;
 using MediaBrowser.Controller.Library;
 using Microsoft.Extensions.Logging;
@@ -395,6 +396,25 @@ public sealed class BatchTests : IDisposable
         _server.Add(later);
         await _server.Quiet();
         Assert.Equal(new[] { later.Id }, Assert.Single(Assert.Single(_server.Sender.Batches)).Message.Titles.Select(t => t.Id));
+    }
+
+    [Fact]
+    public async Task TheAdminSwitchStopsSendingAndTurnedBackOnSendsToTheSameSubscriptions()
+    {
+        var annPhone = _server.Subscribe(_server.Person("ann"), "ann-phone");
+        Assert.True(_server.Settings.Save(false, PluginConfiguration.DefaultRelay));
+        _server.Add(_server.Movie(_server.Movies, "PG"));
+        await _server.Quiet();
+        Assert.Empty(_server.Sender.Batches);
+        Assert.Equal(1, _server.Subscriptions.Count);
+
+        Assert.True(_server.Settings.Save(true, PluginConfiguration.DefaultRelay));
+        var later = _server.Movie(_server.Movies, "PG");
+        _server.Add(later);
+        await _server.Quiet();
+        var delivery = Assert.Single(Assert.Single(_server.Sender.Batches));
+        Assert.Equal(annPhone.Handle, delivery.Subscription.Handle);
+        Assert.Equal(new[] { later.Id }, delivery.Message.Titles.Select(t => t.Id));
     }
 
     [Fact]

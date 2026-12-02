@@ -12,7 +12,7 @@ public class PluginConfiguration : BasePluginConfiguration
 
     /// <summary>
     /// Gets or sets a value indicating whether the plugin sends. When it is off, <c>info</c> says so
-    /// and the plugin takes no new subscriptions.
+    /// and the plugin takes no new subscriptions and sends nothing, but keeps the subscriptions it has.
     /// </summary>
     public bool Enabled { get; set; } = true;
 

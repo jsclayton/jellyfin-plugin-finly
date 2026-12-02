@@ -17,7 +17,7 @@ namespace Jellyfin.Plugin.Finly;
 /// <c>&lt;plugins&gt;/Jellyfin.Plugin.Finly</c>, is not the versioned folder the plugin is installed in,
 /// so the subscriptions survive an update.
 /// </remarks>
-public class Plugin : BasePlugin<PluginConfiguration>
+public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 {
     /// <summary>The plugin's ID. plugin.json names it too.</summary>
     public const string PluginId = "9473d908-67d5-4f8f-8ef1-b73268d3ffc0";
@@ -61,6 +61,17 @@ public class Plugin : BasePlugin<PluginConfiguration>
 
     /// <inheritdoc />
     public override Guid Id => Guid.Parse(PluginId);
+
+    /// <summary>
+    /// The plugin's page in the dashboard, and its script: <c>configurationpage?name=Finly</c> and
+    /// <c>configurationpage?name=finly.js</c>.
+    /// </summary>
+    /// <returns>The pages, each an embedded resource.</returns>
+    public IEnumerable<PluginPageInfo> GetPages() => new[]
+    {
+        new PluginPageInfo { Name = PluginName, EmbeddedResourcePath = typeof(Plugin).Namespace + ".Web.finly.html" },
+        new PluginPageInfo { Name = "finly.js", EmbeddedResourcePath = typeof(Plugin).Namespace + ".Web.finly.js" },
+    };
 
     /// <summary>
     /// Saves new settings, with the relay in normal form. A relay that isn't <c>https</c> is refused

@@ -33,9 +33,9 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
     internal static SubscriptionStore NewStore(Func<Plugin> plugin) =>
         new(() => plugin().DataFolderPath, () => plugin().IsRetired);
 
-    /// <summary>The plugin's settings. Sending is off once the plugin is uninstalled.</summary>
+    /// <summary>The plugin's settings, saved as Jellyfin saves them. Sending is off once the plugin is uninstalled.</summary>
     /// <param name="plugin">Finds the plugin, when the settings are first read.</param>
     /// <returns>The settings.</returns>
     internal static FinlySettings NewSettings(Func<Plugin> plugin) =>
-        new(() => plugin().Configuration, () => plugin().IsRetired);
+        new(() => plugin().Configuration, () => plugin().IsRetired, c => plugin().UpdateConfiguration(c));
 }

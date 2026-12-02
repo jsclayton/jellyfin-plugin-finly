@@ -96,7 +96,7 @@ public class FinlyController : ControllerBase
             return Error(StatusCodes.Status503ServiceUnavailable, "disabled");
         }
 
-        var body = await ReadBody().ConfigureAwait(false);
+        var body = await ReadBody(HttpContext).ConfigureAwait(false);
         if (body is null || !TryReadRegister(body, out var handleText, out var keyText, out var offered))
         {
             return Error(StatusCodes.Status400BadRequest, "bad_request");
@@ -205,7 +205,11 @@ public class FinlyController : ControllerBase
         w.WriteEndArray();
     }
 
-    private static ContentResult Json(int status, Action<Utf8JsonWriter> write)
+    /// <summary>A JSON answer, written in the order given.</summary>
+    /// <param name="status">The status.</param>
+    /// <param name="write">Writes the object's fields.</param>
+    /// <returns>The answer.</returns>
+    internal static ContentResult Json(int status, Action<Utf8JsonWriter> write)
     {
         using var buffer = new MemoryStream();
         using (var w = new Utf8JsonWriter(buffer))
@@ -223,7 +227,11 @@ public class FinlyController : ControllerBase
         };
     }
 
-    private static ContentResult Error(int status, string code) => Json(status, w => w.WriteString("error", code));
+    /// <summary>An error answer, <c>{"error": "&lt;code&gt;"}</c>.</summary>
+    /// <param name="status">The status.</param>
+    /// <param name="code">The error's code.</param>
+    /// <returns>The answer.</returns>
+    internal static ContentResult Error(int status, string code) => Json(status, w => w.WriteString("error", code));
 
     /// <summary>
     /// Finds the request's sign-in from the device row its token belongs to (PROTOCOL.md § 11). Nothing comes
@@ -256,13 +264,15 @@ public class FinlyController : ControllerBase
     }
 
     /// <summary>Reads the request body, or <c>null</c> when it is over <see cref="MaxBodyBytes"/>.</summary>
-    private async Task<byte[]?> ReadBody()
+    /// <param name="http">The request.</param>
+    /// <returns>The body.</returns>
+    internal static async Task<byte[]?> ReadBody(HttpContext http)
     {
         var buffer = new byte[MaxBodyBytes + 1];
         var length = 0;
         while (length < buffer.Length)
         {
-            var read = await Request.Body.ReadAsync(buffer.AsMemory(length), HttpContext.RequestAborted).ConfigureAwait(false);
+            var read = await http.Request.Body.ReadAsync(buffer.AsMemory(length), http.RequestAborted).ConfigureAwait(false);
             if (read == 0)
             {
                 break;

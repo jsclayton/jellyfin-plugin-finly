@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Finly</title>
+</head>
+<body>
+    <div id="FinlyConfigPage" data-role="page" class="page type-interior pluginConfigurationPage"
+         data-require="emby-input,emby-button,emby-checkbox" data-controller="__plugin/finly.js">
+        <div data-role="content">
+            <div class="content-primary">
+                <form id="FinlyConfigForm">
+                    <div class="verticalSection">
+                        <h2 class="sectionTitle">Finly</h2>
+                        <p>Finly tells the Finly app about new episodes and seasons, through a relay that can't read
+                            what it carries.</p>
+                    </div>
+
+                    <div class="verticalSection">
+                        <h3 class="sectionTitle">Subscriptions</h3>
+                        <p><span id="FinlyCount" class="finlyCount">…</span></p>
+                        <div class="fieldDescription">How many Finly sign-ins on this server get new-content
+                            notifications. The plugin shows only the count.</div>
+                    </div>
+
+                    <div class="checkboxContainer checkboxContainer-withDescription">
+                        <label class="emby-checkbox-label">
+                            <input id="FinlyEnabled" type="checkbox" is="emby-checkbox" />
+                            <span>Send notifications</span>
+                        </label>
+                        <div class="fieldDescription checkboxFieldDescription">Turn this off to stop all sending.
+                            The plugin keeps its subscriptions, so turning it back on resumes.</div>
+                    </div>
+
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="FinlyRelay">Relay</label>
+                        <input id="FinlyRelay" type="url" is="emby-input" required pattern="https://.*" />
+                        <div class="fieldDescription">The relay the plugin sends through. It must be an https
+                            address. The app registers only when this is the relay it uses.</div>
+                    </div>
+
+                    <p id="FinlyStatus" class="fieldDescription"></p>
+
+                    <div>
+                        <button is="emby-button" type="submit" class="raised button-submit block emby-button">
+                            <span>Save</span>
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+</body>
+</html>

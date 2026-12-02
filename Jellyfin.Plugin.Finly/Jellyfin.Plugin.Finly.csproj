@@ -30,6 +30,12 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- The dashboard's page for the plugin, and its script (Plugin.GetPages). -->
+    <EmbeddedResource Include="Web\finly.html" />
+    <EmbeddedResource Include="Web\finly.js" />
+  </ItemGroup>
+
+  <ItemGroup>
     <InternalsVisibleTo Include="Jellyfin.Plugin.Finly.Tests" />
   </ItemGroup>
 

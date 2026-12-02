@@ -149,7 +149,7 @@ internal sealed class TestServer : IDisposable
 
     public TestServer()
     {
-        Plugin = new Plugin(new TestPaths(_root), new RecordingXml(), NullLogger<Plugin>.Instance);
+        Plugin = new Plugin(new TestPaths(_root), Xml, NullLogger<Plugin>.Instance);
         Folder = Plugin.DataFolderPath;
         Directory.CreateDirectory(Folder);
         Store = PluginServiceRegistrator.NewStore(() => Plugin);
@@ -158,6 +158,9 @@ internal sealed class TestServer : IDisposable
     }
 
     public Plugin Plugin { get; }
+
+    /// <summary>Where the plugin saves its settings.</summary>
+    public RecordingXml Xml { get; } = new();
 
     public FinlySettings Settings { get; }
 
@@ -205,6 +208,15 @@ internal sealed class TestServer : IDisposable
         return Answer.From(await controller.DeleteSubscription());
     }
 
+    /// <summary>The dashboard page's state, as an admin reads it.</summary>
+    public Answer Admin() => Answer.From(NewAdminController(null).GetState());
+
+    /// <summary>The dashboard page's save, as an admin sends it.</summary>
+    public async Task<Answer> Admin(string body) => Answer.From(await NewAdminController(body).PostState());
+
+    public Task<Answer> Admin(bool enabled, string relay) =>
+        Admin(JsonSerializer.Serialize(new { enabled, relay }));
+
     public void Dispose()
     {
         if (!Directory.Exists(_root))
@@ -232,7 +244,7 @@ internal sealed class TestServer : IDisposable
     private SubscriptionService NewService() =>
         new(Store, Devices, Time, NullLogger<SubscriptionService>.Instance);
 
-    private FinlyController NewController(string? body)
+    private static DefaultHttpContext NewRequest(string? body)
     {
         var http = new DefaultHttpContext();
         if (body is not null)
@@ -241,11 +253,20 @@ internal sealed class TestServer : IDisposable
             http.Request.ContentType = "application/json";
         }
 
-        return new FinlyController(Subscriptions, Devices, Authorization, Settings)
-        {
-            ControllerContext = new ControllerContext { HttpContext = http },
-        };
+        return http;
     }
+
+    private FinlyController NewController(string? body) =>
+        new(Subscriptions, Devices, Authorization, Settings)
+        {
+            ControllerContext = new ControllerContext { HttpContext = NewRequest(body) },
+        };
+
+    private FinlyAdminController NewAdminController(string? body) =>
+        new(Subscriptions, Settings)
+        {
+            ControllerContext = new ControllerContext { HttpContext = NewRequest(body) },
+        };
 }
 
 /// <summary>A route's answer: its status and, when it has one, its JSON body.</summary>

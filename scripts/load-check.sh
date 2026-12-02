@@ -2,7 +2,9 @@
 # Start a throwaway Jellyfin server in Docker with the packaged plugin, and check that:
 #   - its log says the plugin loaded;
 #   - the server finishes starting ("Startup complete") with no [ERR] line that names the plugin;
-#   - the plugin's routes answer: GET /Finly/Info with no sign-in is 401 (a 404 means they never registered).
+#   - the plugin's routes answer: GET /Finly/Info and GET /Finly/Admin with no sign-in are 401 (a 404 means they
+#     never registered);
+#   - the dashboard serves the plugin's page and the script it names.
 # Removes the container and its folders afterwards.
 #
 #   scripts/load-check.sh <image, such as jellyfin/jellyfin:10.11.9@sha256:...>
@@ -70,5 +72,16 @@ fi
 status=$(docker exec "$container" curl -s -o /dev/null -w '%{http_code}' http://localhost:8096/Finly/Info || true)
 [[ $status == 401 ]] || fail "GET /Finly/Info with no sign-in answered '$status', not 401"
 echo "ok: GET /Finly/Info with no sign-in answered 401"
+
+status=$(docker exec "$container" curl -s -o /dev/null -w '%{http_code}' http://localhost:8096/Finly/Admin || true)
+[[ $status == 401 ]] || fail "GET /Finly/Admin with no sign-in answered '$status', not 401"
+echo "ok: GET /Finly/Admin with no sign-in answered 401"
+
+# The dashboard serves a plugin's pages without a sign-in; the page loads its script by the name it gives.
+page=$(docker exec "$container" curl -sf 'http://localhost:8096/web/ConfigurationPage?name=Finly' || true)
+grep -qF 'data-controller="__plugin/finly.js"' <<<"$page" || fail "did not serve the plugin's page"
+script=$(docker exec "$container" curl -sf 'http://localhost:8096/web/ConfigurationPage?name=finly.js' || true)
+grep -qF 'Finly/Admin' <<<"$script" || fail "did not serve the page's script"
+echo "ok: the dashboard serves the plugin's page and its script"
 
 echo "ok: $image loaded $name $version and started"

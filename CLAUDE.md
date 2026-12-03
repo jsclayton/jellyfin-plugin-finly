@@ -21,7 +21,7 @@ Warnings are errors in both projects. Jellyfin's own packages are referenced wit
 just build          # dotnet build, Release, warnings as errors
 just test           # dotnet test
 just package        # the release zip, with meta.json, the image and the notices, in dist/
-just load <image>   # start that Jellyfin image in Docker with the packaged plugin, and check it loaded
+just load <image>   # start that Jellyfin image in Docker with the packaged plugin, check it loaded, and sign in to its routes
 ```
 
 ## Checks
@@ -29,7 +29,7 @@ just load <image>   # start that Jellyfin image in Docker with the packaged plug
 Every pull request must pass these before it merges (a ruleset on `main` requires them):
 
 - `PR Title` (`.github/workflows/pr-title.yml`): a Conventional Commit with a lowercase subject, at most 92 characters. It becomes the squash commit on `main`.
-- `build`, `test` and `load` (`.github/workflows/ci.yml`). `load` packages the plugin and checks it loads on the oldest supported Jellyfin, the newest 10.11 and the newest 12. Every image is pinned by digest; when a newer Jellyfin ships, move its pin up in a pull request.
+- `build`, `test` and `load` (`.github/workflows/ci.yml`). `load` packages the plugin and checks it loads on the oldest supported Jellyfin, the newest 10.11 and the newest 12: its routes refuse a request with no sign-in (401), and, after the startup wizard and a second user who isn't an administrator, `GET /Finly/Info` answers 200 for each user and `GET /Finly/Admin` answers 200 for the administrator and 403 for the other. Every image is pinned by digest; when a newer Jellyfin ships, move its pin up in a pull request.
 - `review`: a commit status set by a reviewer who didn't write the change.
 
 Pin every action, image and package to an exact version.

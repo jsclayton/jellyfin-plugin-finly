@@ -4,7 +4,10 @@
 #   - the server finishes starting ("Startup complete") with no [ERR] line that names the plugin;
 #   - the plugin's routes answer: GET /Finly/Info and GET /Finly/Admin with no sign-in are 401 (a 404 means they
 #     never registered);
-#   - the dashboard serves the plugin's page and the script it names.
+#   - the dashboard serves the plugin's page and the script it names;
+#   - signed in, the routes' controllers resolve: after the startup wizard makes an administrator and the script
+#     adds a user who isn't one, GET /Finly/Info is 200 for each, and GET /Finly/Admin is 200 for the administrator
+#     and 403 for the other user.
 # Removes the container and its folders afterwards.
 #
 #   scripts/load-check.sh <image, such as jellyfin/jellyfin:10.11.9@sha256:...>
@@ -83,5 +86,57 @@ grep -qF 'data-controller="__plugin/finly.js"' <<<"$page" || fail "did not serve
 script=$(docker exec "$container" curl -sf 'http://localhost:8096/web/ConfigurationPage?name=finly.js' || true)
 grep -qF 'Finly/Admin' <<<"$script" || fail "did not serve the page's script"
 echo "ok: the dashboard serves the plugin's page and its script"
+
+# Sign in. The startup wizard's routes are the same on every supported version: GET /Startup/User makes the first
+# user, who is the administrator, and POST /Startup/User names it and sets its password.
+base=http://localhost:8096
+client='MediaBrowser Client="Finly load check", Device="load-check", Version="1.0.0"'
+# api <method> <path> <Authorization header> [<JSON body>]: prints the body, then the status on its own line.
+api() {
+    local args=(-s -X "$1" -H "Authorization: $3" -w '\n%{http_code}')
+    [[ $# -ge 4 ]] && args+=(-H 'Content-Type: application/json' -d "$4")
+    docker exec "$container" curl "${args[@]}" "$base$2" || true
+}
+status_of() { tail -n1 <<<"$1"; }
+body_of() { sed '$d' <<<"$1"; }
+expect() { # expect <status> <answer> <what>
+    local got
+    got=$(status_of "$2")
+    [[ $got == "$1" ]] || fail "$3 answered '$got', not $1: $(body_of "$2" | head -c 300)"
+}
+
+# Both users' passwords are made fresh for each run.
+admin_password=$(openssl rand -hex 16)
+user_password=$(openssl rand -hex 16)
+setup="$client, DeviceId=\"finly-load-setup\""
+expect 200 "$(api GET /Startup/User "$setup")" "GET /Startup/User"
+expect 204 "$(api POST /Startup/User "$setup" "{\"Name\":\"finly-admin\",\"Password\":\"$admin_password\"}")" "POST /Startup/User"
+expect 204 "$(api POST /Startup/Complete "$setup")" "POST /Startup/Complete"
+
+# sign_in <user> <password> <device ID> <is an administrator: true|false>: prints the sign-in's Authorization header,
+# with its token.
+sign_in() {
+    local answer token admin
+    answer=$(api POST /Users/AuthenticateByName "$client, DeviceId=\"$3\"" "{\"Username\":\"$1\",\"Pw\":\"$2\"}")
+    expect 200 "$answer" "POST /Users/AuthenticateByName as $1"
+    token=$(body_of "$answer" | jq -er .AccessToken) || fail "signing in as $1 gave no token"
+    admin=$(body_of "$answer" | jq -r .User.Policy.IsAdministrator)
+    [[ $admin == "$4" ]] || fail "$1's IsAdministrator is '$admin', not $4"
+    echo "$client, DeviceId=\"$3\", Token=\"$token\""
+}
+admin=$(sign_in finly-admin "$admin_password" finly-load-admin true)
+expect 200 "$(api POST /Users/New "$admin" "{\"Name\":\"finly-user\",\"Password\":\"$user_password\"}")" "POST /Users/New as finly-admin"
+user=$(sign_in finly-user "$user_password" finly-load-user false)
+echo "ok: the startup wizard made the administrator finly-admin, and finly-admin added finly-user, who isn't one"
+
+# route <method> <path> <user> <Authorization header> <expected status>
+route() {
+    expect "$5" "$(api "$1" "$2" "$4")" "$1 $2 as $3"
+    echo "ok: $1 $2 as $3 answered $5"
+}
+route GET /Finly/Info finly-admin "$admin" 200
+route GET /Finly/Info finly-user "$user" 200
+route GET /Finly/Admin finly-admin "$admin" 200
+route GET /Finly/Admin finly-user "$user" 403
 
 echo "ok: $image loaded $name $version and started"

@@ -2,7 +2,7 @@
 
 `just release <version>` takes the release notes from the section headed `## <version>`. It refuses a version that has no section here, or an empty one.
 
-## 0.1.0
+## 1.1.0
 
 - The plugin loads on Jellyfin 10.11.9 and later, and on 12.
 - The Finly app can ask the plugin what it speaks (`GET /Finly/Info`), and register, renew and remove a sign-in's subscription (`PUT` and `DELETE /Finly/v1/Subscription`), always as that sign-in: never with an API key, and never for another sign-in.

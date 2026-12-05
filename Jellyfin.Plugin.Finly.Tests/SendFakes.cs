@@ -249,6 +249,7 @@ internal sealed record KeyPair(byte[] Private, byte[] Public)
 {
     public static KeyPair New()
     {
+        // A test key, made fresh for each test and never used anywhere real.
         var key = new X25519PrivateKeyParameters(new SecureRandom());
         return new KeyPair(key.GetEncoded(), key.GeneratePublicKey().GetEncoded());
     }

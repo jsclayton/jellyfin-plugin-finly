@@ -8,6 +8,7 @@
     "lowSHex": "0834e36ad29a83bf2bc9385e491d6099c8fdf9d1ed67aa7ea5f51f93782857a9"
   },
   "key": {
+    "testOnly": "A test key, derived from a label for these vectors. It was never registered with Apple and is never used anywhere real.",
     "p8": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg9Yx0aDWnIr5Y7tbE\nH284fOsw8crz9pLs00gUEfg1Tf2hRANCAAR/iJ25w0BUxij9hmSAo4UJpVvcr6dl\ndvGLXvE78aEEIN8q9uiHlBc87brzBYnn2pAVfK4tiRlW2slSQ8vGNyJe\n-----END PRIVATE KEY-----\n",
     "scalarHex": "f58c746835a722be58eed6c41f6f387ceb30f1caf3f692ecd3481411f8354dfd",
     "publicKeyHex": "047f889db9c34054c628fd866480a38509a55bdcafa76576f18b5ef13bf1a10420df2af6e88794173cedbaf30589e7da90157cae2d891956dac95243cbc637225e",

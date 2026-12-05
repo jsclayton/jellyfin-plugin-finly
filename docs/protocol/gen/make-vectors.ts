@@ -452,7 +452,10 @@ async function checkAttestedKey(s: string, now: number, r: L.Keyring, p: Policy)
       source: "RFC 6979 § A.2.5, P-256 with SHA-256, message 'sample'. Checks the signer's nonce: run it before normalising.",
       privateKeyHex: hex(rfcX), rHex: r, sHex: s, lowSHex: lowS,
     },
-    key: { p8: pem, scalarHex: hex(scalar), publicKeyHex: hex(pub), keyId, teamId },
+    key: {
+      testOnly: "A test key, derived from a label for these vectors. It was never registered with Apple and is never used anywhere real.",
+      p8: pem, scalarHex: hex(scalar), publicKeyHex: hex(pub), keyId, teamId,
+    },
     now: NOW,
     iat,
     headerJson: `{"alg":"ES256","kid":"${keyId}"}`,

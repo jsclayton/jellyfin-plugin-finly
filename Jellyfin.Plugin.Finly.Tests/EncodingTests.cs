@@ -35,6 +35,7 @@ public class EncodingTests
     [Fact]
     public void X25519OracleMatchesRfc7748()
     {
+        // RFC 7748 § 5.2's published test scalar and u-coordinate: a test key, never used anywhere real.
         var output = X25519(
             Convert.FromHexString("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"),
             Convert.FromHexString("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"));

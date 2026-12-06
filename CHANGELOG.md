@@ -2,6 +2,10 @@
 
 `just release <version>` takes the release notes from the section headed `## <version>`. It refuses a version that has no section here, or an empty one.
 
+## 1.1.1
+
+- Release builds no longer carry the path of the folder they were built in. The build fails if a packaged DLL still holds one.
+
 ## 1.1.0
 
 - The plugin loads on Jellyfin 10.11.9 and later, and on 12.

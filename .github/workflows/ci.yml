@@ -28,6 +28,8 @@ jobs:
         with:
           global-json-file: global.json
       - run: dotnet build Jellyfin.Plugin.Finly.sln -c Release -warnaserror
+      - name: No local path in the plugin's DLLs
+        run: scripts/check-paths.sh Jellyfin.Plugin.Finly/bin/Release/net9.0/*.dll
 
   test:
     name: test

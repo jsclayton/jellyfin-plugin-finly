@@ -1,0 +1,10 @@
+<Project>
+
+  <PropertyGroup>
+    <!-- A Release build is the one that ships, so it must not name the machine that built it:
+         this maps the source and package folders to neutral paths (/_/...) in the DLL and its
+         symbols. Debug builds keep real paths, so a local debugger finds the source. -->
+    <ContinuousIntegrationBuild Condition="'$(Configuration)' == 'Release'">true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
+</Project>

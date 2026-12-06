@@ -10,7 +10,7 @@ Finly for Jellyfin: a Jellyfin server plugin that tells the Finly app about new 
 - `Jellyfin.Plugin.Finly.Tests/`: xUnit tests.
 - `plugin.json`: the package fields for the release zip and the plugin repository's manifest. Its `guid` and `name` must match `Plugin.cs` (a test checks).
 - `assets/plugin-image.svg` and its PNG: the dashboard's plugin tile. `just render-image` (macOS) renders the PNG; commit both.
-- `scripts/`: the release scripts, the load check and the image renderer.
+- `scripts/`: the release scripts, the load check, the check for local paths in the built DLLs and the image renderer.
 - `CHANGELOG.md`: one `## a.b.c` section per release.
 
 Warnings are errors in both projects. Jellyfin's own packages are referenced with `<ExcludeAssets>runtime</ExcludeAssets>`: the server provides them. A third-party assembly the plugin ships goes in the justfile's `assemblies` list, and its licence notice in `THIRD-PARTY-NOTICES.txt`, which the zip carries.

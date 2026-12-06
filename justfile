@@ -45,6 +45,7 @@ package version="": (build version)
     for dll in {{ assemblies }}; do
         cp "{{ out }}/$dll" "$stage/"
     done
+    scripts/check-paths.sh "$stage"/*.dll
     cp "{{ image }}" "{{ notices }}" "$stage/"
     # Jellyfin keeps the zip's autoUpdate when it installs from a repository, so it must be true.
     jq -n \

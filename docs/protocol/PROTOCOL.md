@@ -282,7 +282,7 @@ A dropped blob loses only a hint. The app's own background refresh still finds t
 
 ## 14. Limits
 
-The relay's limits are relay § 9: the lives of a challenge (120 s), a handle (30 days) and an attested key (365 days), the previous seal secret's 35 days, the request bodies, 100 pairs per push request, `MAX_OPEN`, `SEND_BUDGET`, and blobs of 1 to 3,000 bytes. Finly's instance sets `SEND_BUDGET` 48 and `MAX_OPEN` 100 (§ 18). Finly's own limits:
+The relay's limits are relay § 9: the lives of a challenge (120 s), a handle (30 days) and an attested key (365 days), the previous seal secret's 35 days, the request bodies, 100 pairs per push request, `MAX_OPEN`, `SEND_BUDGET`, and blobs of 1 to 3,000 bytes. Finly's own limits:
 
 | Limit | Value | Why |
 |---|---|---|
@@ -316,9 +316,9 @@ An item whose rating still hasn't landed when the burst ends is judged as unrate
 
 The relay keeps no counters. Finly's zone has the rate limiting rule relay § 9.1 describes, which acts before the Worker runs: path starts with `/apns/`, counted by address, **20 requests per 10 seconds**, block for 10 seconds.
 
-- A plugin sends its requests one at a time, at least 1 second apart (§ 12.6), so it makes at most 10 requests in any 10 seconds and stays under the limit. A server with 1,000 subscriptions on Workers Free needs at least 21 requests (48 sends each), so a burst takes about 21 seconds or more. If a plugin is blocked anyway, it waits `retryAfter` 60 and counts a re-send.
+- A plugin sends its requests one at a time, at least 1 second apart (§ 12.6), so it makes at most 10 requests in any 10 seconds and stays under the limit. A server with many subscriptions needs several requests, so a large burst takes some seconds. If a plugin is blocked anyway, it waits `retryAfter` 60 and counts a re-send.
 - An app makes two requests per renewal (a challenge and a mint), so many phones behind one carrier address are fine.
-- It doesn't stop a flood from many addresses. Such a flood can spend the daily quota on Workers Free and stop pushes for everyone until the reset; nothing leaks, and the apps keep polling.
+- It doesn't stop a flood from many addresses. Such a flood can spend the relay's daily quota and stop pushes for everyone until the reset; nothing leaks, and the apps keep polling.
 
 ## 15. Versions
 
@@ -389,24 +389,20 @@ The CryptoKit and .NET HPKE implementations used to design this protocol each op
 
 ## 18. Finly's instance
 
-Finly's instance of the relay is the library at a release tag (`v1.0.0`), pinned to that tag's commit, deployed with Finly's settings:
+Finly's instance of the relay is the library at a release tag (`v1.0.0`), pinned to that tag's commit, and deployed with Finly's own settings. Those values are kept private. What a reader of this protocol needs is what each setting is for:
 
-| Setting | Finly's value |
+| Setting | What it decides |
 |---|---|
-| Route | `getfinly.app/apns/*`, a zone route on `getfinly.app`, so a request never reaches the website's Worker on the same hostname |
-| `BASE_PATH` | `/apns` |
-| `APNS_TEAM_ID` | Finly's team |
-| `APP_IDS` | Finly's app, one bundle ID for iOS and tvOS. The extensions don't register for push |
-| `ALLOWED_CATEGORIES` | `2,4`: TestFlight and the App Store. `5` (enterprise, ad hoc) is never in Finly's |
-| `ALLOW_DEVELOPMENT` | `true` while the app's push work needs Debug builds, which attest in development with category 3. Only a build signed by the team can use that environment. Turn it off once that work is done |
-| `ALLOW_NO_CATEGORY` | `true` |
-| `SEND_BUDGET` | `48`: Workers Free's 50 subrequests per invocation, less two spare |
-| `MAX_OPEN` | `100` |
-| Secrets | `SEAL_KEY_CURRENT` (and `SEAL_KEY_PREVIOUS` during a rotation), `APNS_KEY` and `APNS_KEY_ID`, set by the account's owner with `wrangler secret put`, never in the repository |
-| Logs | Every Cloudflare log, trace, Logpush and tail off; no `workers.dev` or preview address (relay § 11) |
+| Route and `BASE_PATH` | Where the relay answers. Finly's is `https://getfinly.app/apns`, the one base the plugin posts to (§ 11.1) |
+| `APNS_TEAM_ID`, `APNS_KEY_ID`, `APNS_KEY` | The APNs key the relay pushes with, and its team |
+| `APP_IDS` | The apps the relay mints and pushes for. Finly's lists Finly's app |
+| `ALLOWED_CATEGORIES`, `ALLOW_DEVELOPMENT`, `ALLOW_NO_CATEGORY` | Which App Attest environments and validation categories `attest` accepts |
+| `SEND_BUDGET`, `MAX_OPEN` | How many pairs one push request sends and opens (relay § 8.3) |
+| `SEAL_KEY_CURRENT`, `SEAL_KEY_PREVIOUS` | The seal secrets (relay § 2), set by the account's owner and never in any repository |
+| Logs | Every Cloudflare log, trace, Logpush and tail off (relay § 11) |
 
-Relay § 13 says what each setting means and how the relay checks them. Until the secrets are set, or if a setting fails its check, every route answers `503 unavailable`.
+Relay § 13 says what each setting means, its default, and how the relay checks them. Until the secrets are set, or if a setting fails its check, every route answers `503 unavailable`.
 
-**The rate limiting rule** for `/apns/` (§ 14.2) and the route's fail-closed behaviour on Workers Free live in Cloudflare's dashboard, not in the Worker.
+**A per-address rate limit** on `/apns/` (§ 14.2) acts before the Worker runs.
 
 **Removing Finly's app from `APP_IDS`** ends every subscription for it, on every server, at the first push (relay § 2.2).

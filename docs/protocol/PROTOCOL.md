@@ -67,7 +67,7 @@ What those sections leave to the app and its senders, Finly settles here.
 - **Which sign-ins share a phone.** The relay's answers never say (relay § 8.3). Inside the send window, a duplicate takes its first pair's answer, so Apple's answers for one token reach every subscription on that phone together: a `410` when the app is deleted, a `429 TooManyRequests`, a `BadDeviceToken`. A plugin that watched for subscriptions that always fail together could guess, over time, that they share a phone. That needs rare events, and mostly comes once the phone is gone.
 - **A deleted app's subscription.** Apple accepted pushes to a deleted app's token for at least 12 minutes after the uninstall, so a dead subscription costs a few wasted pushes before it is `gone`. The handle's 30 days and the plugin's 60 days without renewal (§ 12.2) are the backstops.
 - **A seal key rotation** (relay § 2.1) keeps the previous secret for 35 days: in that time every app renews its handles (at 20 days, § 13) and registers them again. **An emergency rotation** drops the previous secret at once: every handle answers `gone`, the plugins delete those subscriptions, and each app registers again at its next daily `info` check (§ 13).
-- **A deployment that drops Finly's app from `APP_IDS`**, or a rollback that brings back older secrets, ends every subscription on every server at the first push (relay § 2.2). So check `APP_IDS` and the key IDs before every deployment (§ 18), and roll back only code, never the secrets.
+- **A deployment that drops Finly's app from `APP_IDS`**, or a rollback that brings back older secrets, ends every subscription on every server at the first push (relay § 2.2). So check `APP_IDS` and the key IDs before every deployment (relay § 2.2), and roll back only code, never the secrets.
 - **Sizes with Finly's blob.** A v1 blob (481 bytes, § 9) makes a 689-byte APNs payload (relay § 8.4). 100 pairs of v1 blobs make about 80 KB of push request, well inside the relay's 512 KB.
 
 ## 9. The blob
@@ -318,7 +318,7 @@ The relay keeps no counters. Finly's zone has the rate limiting rule relay § 9.
 
 - A plugin sends its requests one at a time, at least 1 second apart (§ 12.6), so it makes at most 10 requests in any 10 seconds and stays under the limit. A server with many subscriptions needs several requests, so a large burst takes some seconds. If a plugin is blocked anyway, it waits `retryAfter` 60 and counts a re-send.
 - An app makes two requests per renewal (a challenge and a mint), so many phones behind one carrier address are fine.
-- It doesn't stop a flood from many addresses. Such a flood can spend the relay's daily quota and stop pushes for everyone until the reset; nothing leaks, and the apps keep polling.
+- It doesn't stop a flood from many addresses. Such a flood can spend a daily quota, if the relay's instance has one, and stop pushes until the reset; nothing leaks, and the apps keep polling.
 
 ## 15. Versions
 

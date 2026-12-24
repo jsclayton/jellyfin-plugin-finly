@@ -675,6 +675,32 @@ public sealed class BatchTests : IDisposable
     }
 
     [Fact]
+    public async Task AgainTheRelayDidntGiveIsNoStrikeWhateverItAnsweredOthers()
+    {
+        var annPhone = _server.Subscribe(_server.Person("ann"), "ann-phone");
+        _server.Subscribe(_server.Person("bea"), "bea-phone");
+
+        // Two requests each time. The relay accepts bea's, and gives no usable answer to ann's (a 503, a timeout):
+        // her again is the sender's own, and says nothing about her.
+        _server.Sender.Raw = batch => new[]
+        {
+            new RequestAnswers(batch.Where(d => d.Subscription.Handle != annPhone.Handle).Select(d => new DeliveryAnswer(d, DeliveryOutcome.Accepted)).ToArray(), true),
+            new RequestAnswers(batch.Where(d => d.Subscription.Handle == annPhone.Handle).Select(d => new DeliveryAnswer(d, DeliveryOutcome.Again, TimeSpan.FromSeconds(60))).ToArray(), false),
+        };
+
+        for (var day = 0; day <= 2; day++)
+        {
+            _server.Add(_server.Movie(_server.Movies, "PG"));
+            await _server.Quiet();
+            Assert.Equal(2, _server.Sender.Batches[^1].Count);
+            Assert.Equal(_server.Time.Now + TimeSpan.FromSeconds(60), _server.Batcher.NextSlot);
+            _server.Advance(TimeSpan.FromHours(24));
+        }
+
+        Assert.DoesNotContain(_server.BatcherLogger.Entries, e => e.Message.StartsWith("Finly parked", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task AnswerTheRelayDidntGiveClearsNoStrike()
     {
         var annPhone = _server.Subscribe(_server.Person("ann"), "ann-phone");

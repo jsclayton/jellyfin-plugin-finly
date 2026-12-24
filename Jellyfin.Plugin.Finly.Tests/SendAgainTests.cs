@@ -417,13 +417,13 @@ public sealed class SendAgainTests : IDisposable
     }
 
     [Fact]
-    public async Task PairAloneInItsRequestNeverParks()
+    public async Task OnlySubscriptionAskedAgainADayApartKeepsItsCountOfResendsAndNeverParks()
     {
         var phone = Subscribe(_server.Person("ann"), "ann-phone");
         AgainFor(phone);
 
-        // Alone every time, a day apart: each is sent again 60 seconds later, and after the third re-send the
-        // titles wait for the next slot, as anyone's do.
+        // The relay answers nobody else, so none of these is a strike. Each is sent again 60 seconds later, and
+        // after the third re-send the titles wait for the next slot, as anyone's do.
         var at = await News();
         Assert.Equal(at + TimeSpan.FromSeconds(60), _server.Batcher.NextSlot);
         foreach (var wait in new[] { TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60), Pacing.Gap, TimeSpan.FromSeconds(60) })
@@ -434,6 +434,134 @@ public sealed class SendAgainTests : IDisposable
         }
 
         Assert.Empty(ParkedLines());
+    }
+
+    [Fact]
+    public async Task SubscriptionAskedAgainWhileAnotherGetsThroughIsParkedAtTheFirstStrikeADayOn()
+    {
+        var (stuck, fine) = TwoPhones();
+
+        // A movie every 7 hours and some, for as long as the test runs, and time passes as on a server: the
+        // listener's own timer fires each run. The stuck phone goes round on its own (three re-sends a minute apart,
+        // then its next slot), and its time never falls on a burst's end.
+        var every = TimeSpan.FromSeconds(25_987);
+        var start = _server.Time.Now;
+        var first = start + Burst.QuietWait;
+        for (var burst = 0; burst < 4; burst++)
+        {
+            _server.Add(_server.Movie(_server.Movies, "G"));
+            await _server.RunTo(start + (every * (burst + 1)));
+        }
+
+        // Four bursts, the last under 22 hours after the first: the other phone got through each time, and the
+        // stuck one was asked for again each time it was sent. Nobody is parked yet.
+        Assert.Equal(4, _relay.Requests.Count(r => Handles(r).Contains(fine.Handle)));
+        Assert.Empty(ParkedLines());
+
+        // The fifth burst ends 28 hours and some after the first. The stuck phone is held, so it isn't in that batch.
+        _server.Add(_server.Movie(_server.Movies, "G"));
+        await _server.RunFor(Burst.QuietWait);
+        var fifth = _server.Time.Now;
+        Assert.True(fifth - first >= Day);
+        Assert.Equal(new[] { fine.Handle }, Handles(_relay.Requests[^1]));
+        Assert.Empty(ParkedLines());
+
+        // Its next send is on its own, and is asked for again: the relay has answered someone else since its last
+        // one, a day and more after the first time that happened. It is parked.
+        var before = _relay.Requests.Count;
+        await _server.RunFor(Pacing.Gap + TimeSpan.FromMinutes(4));
+        Assert.Single(ParkedLines());
+        Assert.Equal(before + 1, _relay.Requests.Count);
+        Assert.Equal(new[] { stuck.Handle }, Handles(_relay.Requests[^1]));
+        var parkedAt = _relay.Requests[^1].At;
+        Assert.Equal(parkedAt + Day, _server.Batcher.NextSlot);
+
+        // Only the first request ever held both phones.
+        Assert.Single(_relay.Requests, r => r.Pairs.Count > 1);
+
+        // From then on it is tried once a day, whatever else is sent.
+        _server.Add(_server.Movie(_server.Movies, "G"));
+        await _server.RunTo(parkedAt + Day - TimeSpan.FromSeconds(1));
+        Assert.Equal(0, _relay.Requests.Skip(before + 1).Count(r => Handles(r).Contains(stuck.Handle)));
+        await _server.RunTo(parkedAt + Day + Day - TimeSpan.FromSeconds(1));
+        Assert.Equal(1, _relay.Requests.Skip(before + 1).Count(r => Handles(r).Contains(stuck.Handle)));
+        Assert.Single(ParkedLines());
+        Assert.Equal(2, _server.Subscriptions.Count);
+    }
+
+    [Fact]
+    public async Task OnlySubscriptionOnTheServerIsNeverParked()
+    {
+        var phone = Subscribe(_server.Person("ann"), "ann-phone");
+        AgainFor(phone);
+
+        // A week of movies, each asked for again every time: there is nobody else for the relay to answer.
+        var every = TimeSpan.FromSeconds(25_987);
+        var start = _server.Time.Now;
+        for (var burst = 0; _server.Time.Now - start < TimeSpan.FromDays(7); burst++)
+        {
+            _server.Add(_server.Movie(_server.Movies, "G"));
+            await _server.RunTo(start + (every * (burst + 1)));
+        }
+
+        Assert.Empty(ParkedLines());
+        Assert.True(_relay.Requests.Count > 1_000);
+
+        // It is still sent as anyone is: again within its next slot.
+        var sent = _relay.Requests.Count;
+        await _server.RunFor(Pacing.Gap + TimeSpan.FromMinutes(4));
+        Assert.True(_relay.Requests.Count > sent);
+    }
+
+    [Fact]
+    public async Task TwoSubscriptionsBothAskedAgainForTwoDaysParkNeither()
+    {
+        var ann = Subscribe(_server.Person("ann"), "ann-phone");
+        var bea = Subscribe(_server.Person("bea"), "bea-phone");
+        _relay.Answer = r => FakeRelay.Answers(r.Pairs.Select(_ => "again"), retryAfter: 60);
+
+        // The relay answers every request, and never with a real answer for anyone.
+        var every = TimeSpan.FromSeconds(25_987);
+        var start = _server.Time.Now;
+        for (var burst = 0; _server.Time.Now - start < TimeSpan.FromDays(2); burst++)
+        {
+            _server.Add(_server.Movie(_server.Movies, "G"));
+            await _server.RunTo(start + (every * (burst + 1)));
+        }
+
+        Assert.Empty(ParkedLines());
+        Assert.All(_relay.Requests, r => Assert.Equal(new[] { ann.Handle, bea.Handle }, Handles(r)));
+        Assert.True(_relay.Requests.Count > 400);
+    }
+
+    [Fact]
+    public async Task AnswerBeforeTheSubscriptionsPreviousSendIsNoStrike()
+    {
+        var (stuck, fine) = TwoPhones();
+
+        // One movie. The other phone gets through, and the stuck one is asked for again: a strike.
+        _server.Add(_server.Movie(_server.Movies, "G"));
+        await _server.RunFor(Burst.QuietWait);
+        var first = _server.Time.Now;
+        Assert.Equal(new[] { stuck.Handle, fine.Handle }, Handles(_relay.Requests[0]));
+
+        // For 30 hours nothing else is added. The stuck phone is sent on its own, again and again, and the relay
+        // answers nobody else: the answer the other phone got is older than the stuck one's previous send, so none
+        // of these is a strike, a day after the first or not.
+        await _server.RunTo(first + TimeSpan.FromHours(30));
+        Assert.True(_relay.Requests.Count > 200);
+        Assert.All(_relay.Requests.Skip(1), r => Assert.Equal(new[] { stuck.Handle }, Handles(r)));
+        Assert.Empty(ParkedLines());
+
+        // Another movie, and the other phone gets through again. The stuck one's next send is a strike, a day and
+        // more after its first: it is parked.
+        _server.Add(_server.Movie(_server.Movies, "G"));
+        await _server.RunFor(Burst.QuietWait);
+        Assert.Equal(new[] { fine.Handle }, Handles(_relay.Requests[^1]));
+        Assert.Empty(ParkedLines());
+        await _server.RunFor(Pacing.Gap + TimeSpan.FromMinutes(4));
+        Assert.Equal(new[] { stuck.Handle }, Handles(_relay.Requests[^1]));
+        Assert.Single(ParkedLines());
     }
 
     [Fact]

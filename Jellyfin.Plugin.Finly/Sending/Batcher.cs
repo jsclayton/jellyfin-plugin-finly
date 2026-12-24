@@ -373,6 +373,7 @@ public sealed class Batcher
 
             // Built now, from the titles as they are now: a pair that comes back carries what was added meanwhile.
             batch.Add(new Delivery(subscription, pending.ToMessage()));
+            _parking.Sent(key, subscription.Handle);
         }
 
         var inLine = new List<PendingTitles>();
@@ -405,7 +406,7 @@ public sealed class Batcher
         var at = _time.GetUtcNow();
         foreach (var delivery in unanswered)
         {
-            Keep(new DeliveryAnswer(delivery, DeliveryOutcome.NotSent), strike: false, at, tally, inLine);
+            Keep(new DeliveryAnswer(delivery, DeliveryOutcome.NotSent), fromRelay: false, at, tally, inLine);
         }
 
         _logger.LogInformation(
@@ -482,16 +483,23 @@ public sealed class Batcher
             return;
         }
 
-        // An again beside a real answer is the pair's own trouble, not the relay's: a strike.
-        var strike = request.FromRelay && answers.Any(a => IsReal(a.Outcome) && a.Delivery is not null && unanswered.Contains(a.Delivery));
-        foreach (var answer in answers)
-        {
-            // An answer for a delivery that isn't this batch's, or a second answer for one, counts for nothing.
-            if (answer.Delivery is null || !unanswered.Remove(answer.Delivery))
-            {
-                continue;
-            }
+        // An answer for a delivery that isn't this batch's, or a second answer for one, counts for nothing.
+        var mine = answers.Where(a => a.Delivery is not null && unanswered.Remove(a.Delivery)).ToList();
 
+        // The relay's real answers first: an again in the same request is judged with them counted.
+        if (request.FromRelay)
+        {
+            foreach (var answer in mine.Where(a => IsReal(a.Outcome)))
+            {
+                if (_parking.Answered(SignInKey.Of(answer.Delivery.Subscription)))
+                {
+                    tally.Through++;
+                }
+            }
+        }
+
+        foreach (var answer in mine)
+        {
             var subscription = answer.Delivery.Subscription;
             var key = SignInKey.Of(subscription);
             switch (answer.Outcome)
@@ -511,13 +519,8 @@ public sealed class Batcher
                     tally.Gone++;
                     break;
                 default:
-                    Keep(answer, strike, at, tally, inLine);
-                    continue;
-            }
-
-            if (request.FromRelay && _parking.Clear(key))
-            {
-                tally.Through++;
+                    Keep(answer, request.FromRelay, at, tally, inLine);
+                    break;
             }
         }
     }
@@ -527,7 +530,7 @@ public sealed class Batcher
     /// wait: a parked subscription for its next daily try, any other for the answer's <c>retryAfter</c>, or for its
     /// next slot once it has been sent again 3 times.
     /// </summary>
-    private void Keep(DeliveryAnswer answer, bool strike, DateTimeOffset at, Tally tally, List<PendingTitles> inLine)
+    private void Keep(DeliveryAnswer answer, bool fromRelay, DateTimeOffset at, Tally tally, List<PendingTitles> inLine)
     {
         var subscription = answer.Delivery.Subscription;
         var key = SignInKey.Of(subscription);
@@ -545,7 +548,7 @@ public sealed class Batcher
             return;
         }
 
-        if (strike && answer.Outcome == DeliveryOutcome.Again && _parking.Strike(key, subscription.Handle, at))
+        if (fromRelay && answer.Outcome == DeliveryOutcome.Again && _parking.Again(key, subscription.Handle, at))
         {
             tally.Parked++;
             pending.Release();

@@ -252,13 +252,14 @@ A subscription gets **at most 2 pushes in any 60 minutes, at least 20 minutes ap
 
 A subscription that is held keeps its pending titles, and later bursts add to them. When its time comes, § 12.4's checks run again (sending is on, the device row is there, the user isn't disabled), and its message is built then, from the titles pending then.
 
-**Parking.** A **strike** is an `again` for a pair in a request where the relay gave at least one other pair a real answer (`accepted`, `gone` or `refused`): the relay works, and the trouble is that pair's own. A pair alone in its request is no strike, and neither is a request with no usable answer (§ 12.6, step 5): they add none and clear none.
+**Parking.** A **strike** is an `again` from the relay for a subscription when the relay has given another subscription a real answer (`accepted`, `gone` or `refused`) in the same request, or at any time since this subscription was last sent: the relay works, and the trouble is this subscription's own. An `again` with no such answer is no strike, and neither is a request with no usable answer (§ 12.6, step 5): they add none and clear none. So the only subscription on a server is never parked, and nobody is while the relay answers no one.
 
-- A subscription is **parked** when a strike comes 24 hours or more after its first strike, with no real answer in between.
+- A subscription is **parked** when a strike comes 24 hours or more after its first strike, with no real answer of its own in between.
 - A parked subscription is tried once every 24 hours: one send, and no re-send.
 - It keeps its pending titles, and it is a subscription like any other: it is counted, and it ends only as § 12.2 says, never for being parked.
-- Any real answer clears the strikes and ends the parking.
-- Strikes and parking are kept in memory, for the handle. A restart forgets them, and a register that brings a new handle starts clean.
+- A real answer of its own clears the strikes and ends the parking.
+- "Since it was last sent" is counted, not timed: the plugin counts the relay's real answers, and each subscription remembers the count at its last send. A clock change makes no strike and hides none.
+- Strikes, parking and that count are kept in memory, for the handle. A restart forgets them, and a register that brings a new handle starts clean.
 
 **The clock.** These waits are read off the server's clock. A time the plugin recorded that is later than now (the clock went back) counts as now from then on. So a clock change parks nobody early, and holds a subscription for at most the wait it was in: an hour of pacing, or a day of parking.
 

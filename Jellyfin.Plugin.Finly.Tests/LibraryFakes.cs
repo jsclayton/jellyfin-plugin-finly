@@ -137,6 +137,7 @@ internal sealed class NewsServer : IDisposable
     };
 
     private readonly TestServer _server;
+    private readonly List<Task> _runs = new();
     private int _rows;
 
     /// <summary>Initializes a new instance of the <see cref="NewsServer"/> class.</summary>
@@ -207,6 +208,12 @@ internal sealed class NewsServer : IDisposable
     public Configuration.PluginConfiguration Configuration => _server.Configuration;
 
     public Configuration.FinlySettings Settings => _server.Settings;
+
+    /// <summary>Gets the subscriptions file.</summary>
+    public SubscriptionStore Store => _server.Store;
+
+    /// <summary>The dashboard page's state, as an admin reads it.</summary>
+    public Answer Admin() => _server.Admin();
 
     public CollectionFolder Movies { get; }
 
@@ -289,7 +296,6 @@ internal sealed class NewsServer : IDisposable
     /// </summary>
     public async Task RunTo(DateTimeOffset until)
     {
-        var runs = new List<Task>();
         for (var turns = 0; ; turns++)
         {
             if (turns > 30_000)
@@ -307,14 +313,14 @@ internal sealed class NewsServer : IDisposable
                 else if (Time.Take(next))
                 {
                     // As the timer's callback does, keeping the run's task.
-                    runs.Add(Listener.TickAsync());
+                    _runs.Add(Listener.TickAsync());
                 }
 
                 continue;
             }
 
-            runs.RemoveAll(r => r.IsCompleted);
-            if (runs.Count == 0 || Time.Next(Blocks) is not null)
+            _runs.RemoveAll(r => r.IsCompleted);
+            if (_runs.Count == 0 || Time.Next(Blocks) is not null)
             {
                 break;
             }
@@ -344,16 +350,35 @@ internal sealed class NewsServer : IDisposable
     }
 }
 
-/// <summary>The sender seam, recording each batch it is handed, and answering as the test says.</summary>
+/// <summary>
+/// The sender seam, recording each batch it is handed, and answering as the test says: every delivery in requests of
+/// <see cref="PerRequest"/>, each answered as the relay would.
+/// </summary>
 internal sealed class RecordingSender : IBatchSender
 {
     public List<IReadOnlyList<Delivery>> Batches { get; } = new();
 
     public Func<Delivery, DeliveryOutcome> Answer { get; set; } = _ => DeliveryOutcome.Accepted;
 
+    /// <summary>Gets or sets the wait an <see cref="DeliveryOutcome.Again"/> asks for.</summary>
+    public TimeSpan RetryAfter { get; set; } = TimeSpan.FromSeconds(60);
+
+    /// <summary>Gets or sets how many deliveries one request holds.</summary>
+    public int PerRequest { get; set; } = 100;
+
+    /// <summary>Gets or sets a value indicating whether the relay answered each pair itself.</summary>
+    public bool FromRelay { get; set; } = true;
+
+    /// <summary>Gets or sets what the sender throws when it is handed a batch, when it should.</summary>
     public Exception? Failure { get; set; }
 
-    public Task<IReadOnlyList<DeliveryOutcome>> SendAsync(IReadOnlyList<Delivery> batch, CancellationToken cancellationToken)
+    /// <summary>Gets or sets what the sender throws after its first request's answers, when it should.</summary>
+    public Exception? FailureAfterTheFirstRequest { get; set; }
+
+    /// <summary>Gets or sets answers the sender hands over as they are, in place of its own.</summary>
+    public Func<IReadOnlyList<Delivery>, IEnumerable<RequestAnswers>>? Raw { get; set; }
+
+    public IAsyncEnumerable<RequestAnswers> SendAsync(IReadOnlyList<Delivery> batch, CancellationToken cancellationToken)
     {
         Batches.Add(batch);
         if (Failure is not null)
@@ -361,6 +386,29 @@ internal sealed class RecordingSender : IBatchSender
             throw Failure;
         }
 
-        return Task.FromResult<IReadOnlyList<DeliveryOutcome>>(batch.Select(Answer).ToArray());
+        return Requests(batch);
+    }
+
+    private async IAsyncEnumerable<RequestAnswers> Requests(IReadOnlyList<Delivery> batch)
+    {
+        await Task.CompletedTask;
+        if (Raw is not null)
+        {
+            foreach (var answers in Raw(batch))
+            {
+                yield return answers;
+            }
+
+            yield break;
+        }
+
+        foreach (var request in batch.Chunk(PerRequest))
+        {
+            yield return new RequestAnswers(request.Select(d => new DeliveryAnswer(d, Answer(d), RetryAfter)).ToArray(), FromRelay);
+            if (FailureAfterTheFirstRequest is not null)
+            {
+                throw FailureAfterTheFirstRequest;
+            }
+        }
     }
 }

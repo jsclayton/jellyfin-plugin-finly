@@ -141,17 +141,19 @@ public sealed class WhatLeavesTests : IDisposable
         var movie = _server.Movie(_server.Movies, "PG");
 
         _server.Add(movie);
-        _server.Advance(Burst.QuietWait);
-        await _server.Run(_server.Tick());
+        await _server.RunFor(Burst.QuietWait);
+        var first = _server.Time.Now;
+        await _server.RunFor(TimeSpan.FromMinutes(10));
 
-        // Sent, then sent again three times, then held: the relay was busy, not wrong.
-        Assert.Equal(1 + RelaySender.MaxResends, _relay.Requests.Count);
-        Assert.NotNull(_server.Batcher.NextSlot);
+        // Sent, then sent again three times, a minute apart, then held: the relay was busy, not wrong.
+        Assert.Equal(
+            new[] { 0, 60, 120, 180 },
+            _relay.Requests.Select(r => (int)(r.At - first).TotalSeconds));
+        Assert.Equal(first + TimeSpan.FromSeconds(180) + Pacing.Gap, _server.Batcher.NextSlot);
 
         _relay.Requests.Clear();
         _relay.Answer = r => FakeRelay.Answers(r.Pairs.Select(_ => "accepted"));
-        _server.Time.Now = _server.Batcher.NextSlot!.Value;
-        await _server.Run(_server.Tick());
+        await _server.RunTo(_server.Batcher.NextSlot!.Value);
 
         var (_, blob) = Assert.Single(Assert.Single(_relay.Requests).Pairs);
         Assert.Equal(movie.Id, new Guid(Opener.Open(blob, key.Private).AsSpan(12, 16), bigEndian: true));

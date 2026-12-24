@@ -10,7 +10,7 @@ namespace Jellyfin.Plugin.Finly.Sending;
 /// <summary>
 /// Hears new movies, episodes, seasons and series, keeps their IDs in the current burst, and hands each burst to
 /// the <see cref="Batcher"/> once it goes quiet (PROTOCOL.md § 12.3). It also wakes the batcher when a subscription
-/// held by pacing may be sent.
+/// it holds back (for pacing, for an answer that asked to send again later, or because it is parked) may be sent.
 /// </summary>
 /// <remarks>
 /// Every callback it registers (the two event handlers, the timer, start and stop) catches everything, in a method
@@ -97,8 +97,8 @@ public sealed class NewContentListener : IHostedService, IDisposable
     }
 
     /// <summary>
-    /// Ends the burst if it has gone quiet, or sends what pacing held if its slot has come, then sets the timer for
-    /// what comes next. Never throws. One run at a time: a call while one runs returns at once, and the run in
+    /// Ends the burst if it has gone quiet, or sends what the batcher held if its time has come, then sets the timer
+    /// for what comes next. Never throws. One run at a time: a call while one runs returns at once, and the run in
     /// progress sets the timer when it ends.
     /// </summary>
     /// <returns>A task that ends with the run.</returns>
@@ -125,8 +125,10 @@ public sealed class NewContentListener : IHostedService, IDisposable
             {
                 await _batcher.EndBurstAsync(items, _stopping.Token).ConfigureAwait(false);
             }
-            else if (_batcher.NextSlot is { } slot && slot <= now)
+            else if (_batcher.NextSlot is not null)
             {
+                // The batcher sends what may now be sent. It works the slot out again either way, so a timer that
+                // fires before the slot (the clock went back) is set again from the clock as it is now.
                 await _batcher.SendHeldAsync(_stopping.Token).ConfigureAwait(false);
             }
         }

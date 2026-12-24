@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Jellyfin.Plugin.Finly.Configuration;
 using Jellyfin.Plugin.Finly.Subscriptions;
@@ -14,11 +15,12 @@ namespace Jellyfin.Plugin.Finly.Sending;
 /// <remarks>
 /// <para>
 /// The requests go one at a time, at least a second apart, to <c>&lt;relay&gt;/v1/push</c> only: never to an address a
-/// client supplied, and never through a redirect. The second holds from one batch to the next too. A pair the relay
-/// answers <c>again</c> is sent again after its <c>retryAfter</c>, first in the next request, at most 3 times.
+/// client supplied, and never through a redirect. The second holds from one batch to the next too. Each request's
+/// answers are handed over before the next request starts, and no pair is posted twice: a pair the relay answers
+/// <c>again</c> is the batcher's to send again, in a later batch.
 /// </para>
 /// <para>
-/// It registers no callback. Every failure inside a send settles the pairs it reached and leaves the rest
+/// It registers no callback. Every failure inside a send answers the pairs it reached, and the rest
 /// <see cref="DeliveryOutcome.NotSent"/>; only the server stopping ends a send with an exception.
 /// </para>
 /// </remarks>
@@ -29,9 +31,6 @@ public sealed class RelaySender : IBatchSender, IDisposable
 
     /// <summary>The largest body of one request, in bytes (PROTOCOL.md § 8.1: over 512 KB is refused).</summary>
     public const int MaxBodyBytes = 512 * 1024;
-
-    /// <summary>How many times a pair the relay answered <c>again</c> is sent again (PROTOCOL.md § 12.6).</summary>
-    public const int MaxResends = 3;
 
     /// <summary>The path of the relay's push route, under the relay's address.</summary>
     public const string PushPath = "/v1/push";
@@ -47,12 +46,6 @@ public sealed class RelaySender : IBatchSender, IDisposable
 
     /// <summary>The wait before a re-send after a request failed as a whole, or answered no usable <c>retryAfter</c>.</summary>
     public static readonly TimeSpan TransientRetryAfter = TimeSpan.FromSeconds(60);
-
-    /// <summary>
-    /// The longest <c>retryAfter</c> the sender waits out: the longest the protocol names (Apple's
-    /// <c>TooManyRequests</c>). A pair asked to wait longer is not sent; its titles wait for its next slot.
-    /// </summary>
-    public static readonly TimeSpan LongestRetryAfter = TimeSpan.FromSeconds(1200);
 
     // {"pairs":[ and ]}: the body around the pairs.
     private const int EnvelopeBytes = 12;
@@ -101,7 +94,7 @@ public sealed class RelaySender : IBatchSender, IDisposable
         /// <summary>The relay answered each pair.</summary>
         Answers,
 
-        /// <summary>The request failed through no fault of its pairs: every pair is <c>again</c>.</summary>
+        /// <summary>The request failed through no fault of its pairs: every pair is <c>again</c>, and the batch goes on.</summary>
         AgainAll,
 
         /// <summary>The relay doesn't serve this route version (404): send nothing more, and keep every titles list.</summary>
@@ -136,32 +129,52 @@ public sealed class RelaySender : IBatchSender, IDisposable
             : null;
 
     /// <inheritdoc />
-    public async Task<IReadOnlyList<DeliveryOutcome>> SendAsync(IReadOnlyList<Delivery> batch, CancellationToken cancellationToken)
+    public async IAsyncEnumerable<RequestAnswers> SendAsync(IReadOnlyList<Delivery> batch, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        var outcomes = new DeliveryOutcome[batch.Count];
         if (batch.Count == 0)
         {
-            return outcomes;
+            yield break;
         }
 
         // The relay is fixed in code, never an address a client supplied.
         if (Endpoint(_settings.Relay) is not { } endpoint)
         {
             _logger.LogWarning("Finly has no https relay to send to, so it sent nothing");
-            return outcomes;
+            yield return Settled(batch, DeliveryOutcome.NotSent);
+            yield break;
         }
 
-        try
+        // Every message in the batch is sealed now (PROTOCOL.md § 12.6, step 1), so sealedAt is the same for each.
+        var sealedAt = _time.GetUtcNow();
+        var pairs = new Queue<Pair>();
+        var unsealed = new List<Delivery>();
+        foreach (var delivery in batch)
         {
-            await SendAsync(endpoint, batch, outcomes, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception e) when (!cancellationToken.IsCancellationRequested)
-        {
-            // Keep what the relay already answered; whatever it didn't stays not sent.
-            _logger.LogWarning("Finly couldn't finish sending a batch: {Kind}", e.GetType().Name);
+            if (Seal(delivery, sealedAt) is { } pair)
+            {
+                pairs.Enqueue(pair);
+            }
+            else
+            {
+                unsealed.Add(delivery);
+            }
         }
 
-        return outcomes;
+        if (unsealed.Count > 0)
+        {
+            // A blob that can't be made would fail the same way at every slot.
+            yield return Settled(unsealed, DeliveryOutcome.Refused);
+        }
+
+        var requests = 0;
+        while (pairs.Count > 0)
+        {
+            var answers = await NextRequestAsync(endpoint, pairs, cancellationToken).ConfigureAwait(false);
+            requests++;
+            yield return answers;
+        }
+
+        _logger.LogDebug("Finly sent {Pairs} pairs in {Requests} requests", batch.Count - unsealed.Count, requests);
     }
 
     /// <inheritdoc />
@@ -207,9 +220,9 @@ public sealed class RelaySender : IBatchSender, IDisposable
                 && double.IsFinite(seconds)
                 && seconds >= 0)
             {
-                // Past the longest wait, say just past it: the pair isn't sent again.
-                retryAfter = seconds > LongestRetryAfter.TotalSeconds
-                    ? LongestRetryAfter + TimeSpan.FromSeconds(1)
+                // Past the longest wait, say just past it: the titles wait for their next slot.
+                retryAfter = seconds > Batcher.LongestRetryAfter.TotalSeconds
+                    ? Batcher.LongestRetryAfter + TimeSpan.FromSeconds(1)
                     : TimeSpan.FromSeconds(Math.Ceiling(seconds));
             }
 
@@ -221,97 +234,68 @@ public sealed class RelaySender : IBatchSender, IDisposable
         }
     }
 
-    private async Task SendAsync(Uri endpoint, IReadOnlyList<Delivery> batch, DeliveryOutcome[] outcomes, CancellationToken cancellationToken)
-    {
-        // Every message in the batch is sealed now (PROTOCOL.md § 12.6, step 1), so sealedAt is the same for each.
-        var sealedAt = _time.GetUtcNow();
-        var fresh = new Queue<Pair>();
-        for (var i = 0; i < batch.Count; i++)
-        {
-            if (Seal(i, batch[i], sealedAt) is { } pair)
-            {
-                fresh.Enqueue(pair);
-            }
-            else
-            {
-                // A blob that can't be made would fail the same way at every slot.
-                outcomes[i] = DeliveryOutcome.Refused;
-            }
-        }
+    /// <summary>The same outcome for each of these deliveries, settled without the relay.</summary>
+    private static RequestAnswers Settled(IEnumerable<Delivery> deliveries, DeliveryOutcome outcome) =>
+        new(deliveries.Select(d => new DeliveryAnswer(d, outcome)).ToArray(), FromRelay: false);
 
-        var waiting = new List<Pair>();
-        var requests = 0;
-        while (fresh.Count > 0 || waiting.Count > 0)
+    /// <summary>
+    /// Waits out the second since the last request, posts the next one, and answers its pairs. A request that ends
+    /// the batch (404, 400, 405, 413, or a failure of the plugin's own) answers every pair that is left too.
+    /// </summary>
+    private async Task<RequestAnswers> NextRequestAsync(Uri endpoint, Queue<Pair> pairs, CancellationToken cancellationToken)
+    {
+        var taken = new List<Pair>();
+        try
         {
             // A second after the last request ended. If the clock has since gone back, a second from now.
             var now = _time.GetUtcNow();
             var start = _lastEnded is { } ended ? Earlier(ended, now) + RequestGap : now;
-            if (fresh.Count == 0)
-            {
-                start = Later(start, waiting.Min(p => p.ReadyAt));
-            }
-
             await WaitUntilAsync(start, cancellationToken).ConfigureAwait(false);
 
-            // The wait is over even if the clock has since gone back.
-            var pairs = Take(waiting, fresh, Later(_time.GetUtcNow(), start));
-            if (pairs.Count == 0)
+            Take(pairs, taken);
+            var (kind, answers, retryAfter) = await PostAsync(endpoint, taken, cancellationToken).ConfigureAwait(false);
+            _lastEnded = _time.GetUtcNow();
+
+            switch (kind)
             {
-                break;
-            }
-
-            var (kind, answers, retryAfter) = await PostAsync(endpoint, pairs, cancellationToken).ConfigureAwait(false);
-            var lastEnded = _time.GetUtcNow();
-            _lastEnded = lastEnded;
-            requests++;
-
-            if (kind is ReplyKind.Stop or ReplyKind.Drop)
-            {
-                // 404: the relay doesn't serve v1, so keep every titles list. 400, 405, 413: the plugin's bug, so drop
-                // the blobs and their titles, which would make the same request again, and keep the subscriptions.
-                var outcome = kind == ReplyKind.Stop ? DeliveryOutcome.NotSent : DeliveryOutcome.Refused;
-                foreach (var pair in pairs.Concat(waiting).Concat(fresh))
-                {
-                    outcomes[pair.Index] = outcome;
-                }
-
-                break;
-            }
-
-            for (var j = 0; j < pairs.Count; j++)
-            {
-                var pair = pairs[j];
-                switch (kind == ReplyKind.Answers ? answers![j] : "again")
-                {
-                    case "accepted":
-                        outcomes[pair.Index] = DeliveryOutcome.Accepted;
-                        break;
-                    case "gone":
-                        outcomes[pair.Index] = DeliveryOutcome.Gone;
-                        break;
-                    case "refused":
-                        outcomes[pair.Index] = DeliveryOutcome.Refused;
-                        break;
-                    default:
-                        // "again", and any answer this plugin doesn't know (PROTOCOL.md § 15). After the third re-send,
-                        // or a wait past the longest, the blob is dropped and the titles wait for the next slot.
-                        if (pair.Resends < MaxResends && retryAfter <= LongestRetryAfter)
-                        {
-                            pair.Resends++;
-                            pair.ReadyAt = lastEnded + retryAfter;
-                            waiting.Add(pair);
-                        }
-
-                        break;
-                }
+                case ReplyKind.Answers:
+                    return new RequestAnswers(taken.Select((pair, i) => Answer(pair, answers![i], retryAfter)).ToArray(), FromRelay: true);
+                case ReplyKind.AgainAll:
+                    // Not these pairs' fault, and no reason to keep the others back: the batch goes on.
+                    return new RequestAnswers(taken.Select(pair => new DeliveryAnswer(pair.Delivery, DeliveryOutcome.Again, retryAfter)).ToArray(), FromRelay: false);
+                default:
+                    // 404: the relay doesn't serve v1, so keep every titles list. 400, 405, 413: the plugin's bug, so drop
+                    // the blobs and their titles, which would make the same request again, and keep the subscriptions.
+                    return Settled(Drain(taken, pairs), kind == ReplyKind.Stop ? DeliveryOutcome.NotSent : DeliveryOutcome.Refused);
             }
         }
+        catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Whatever the relay didn't answer stays not sent.
+            _logger.LogWarning("Finly couldn't finish sending a batch: {Kind}", e.GetType().Name);
+            return Settled(Drain(taken, pairs), DeliveryOutcome.NotSent);
+        }
+    }
 
-        _logger.LogDebug("Finly sent {Pairs} pairs in {Requests} requests", batch.Count, requests);
+    /// <summary>One pair's answer (PROTOCOL.md § 12.6, step 4). Any string this plugin doesn't know is <c>again</c> (§ 15).</summary>
+    private static DeliveryAnswer Answer(Pair pair, string answer, TimeSpan retryAfter) => answer switch
+    {
+        "accepted" => new DeliveryAnswer(pair.Delivery, DeliveryOutcome.Accepted),
+        "gone" => new DeliveryAnswer(pair.Delivery, DeliveryOutcome.Gone),
+        "refused" => new DeliveryAnswer(pair.Delivery, DeliveryOutcome.Refused),
+        _ => new DeliveryAnswer(pair.Delivery, DeliveryOutcome.Again, retryAfter),
+    };
+
+    /// <summary>Every delivery left in the batch: the request's, then those not yet posted. None is left after.</summary>
+    private static List<Delivery> Drain(List<Pair> taken, Queue<Pair> pairs)
+    {
+        var left = taken.Concat(pairs).Select(p => p.Delivery).ToList();
+        pairs.Clear();
+        return left;
     }
 
     /// <summary>Seals one delivery, and writes its pair as JSON. <c>null</c> when it can't be sealed or sent.</summary>
-    private Pair? Seal(int index, Delivery delivery, DateTimeOffset sealedAt)
+    private Pair? Seal(Delivery delivery, DateTimeOffset sealedAt)
     {
         var subscription = delivery.Subscription;
         try
@@ -323,7 +307,7 @@ public sealed class RelaySender : IBatchSender, IDisposable
 
             var blob = Blob.Seal(delivery.Message.Encode(sealedAt), subscription.PublicKey);
             var json = PairJson(subscription.Handle, Base64Url.Encode(blob));
-            return EnvelopeBytes + json.Length <= MaxBodyBytes ? new Pair(index, json) : null;
+            return EnvelopeBytes + json.Length <= MaxBodyBytes ? new Pair(delivery, json) : null;
         }
         catch (Exception e)
         {
@@ -332,40 +316,21 @@ public sealed class RelaySender : IBatchSender, IDisposable
         }
     }
 
-    /// <summary>
-    /// The next request's pairs: those waiting to be sent again whose wait is over, in their order, then new ones, up
-    /// to 100 pairs and 512 KB of body.
-    /// </summary>
-    private static List<Pair> Take(List<Pair> waiting, Queue<Pair> fresh, DateTimeOffset now)
+    /// <summary>The next request's pairs, in the batch's order: up to 100 pairs and 512 KB of body.</summary>
+    private static void Take(Queue<Pair> pairs, List<Pair> taken)
     {
-        var pairs = new List<Pair>();
         var bytes = EnvelopeBytes;
-        bool Fits(Pair pair) => pairs.Count < MaxPairs && bytes + pair.Json.Length + (pairs.Count > 0 ? 1 : 0) <= MaxBodyBytes;
-        void Add(Pair pair)
+        while (pairs.Count > 0 && taken.Count < MaxPairs)
         {
-            bytes += pair.Json.Length + (pairs.Count > 0 ? 1 : 0);
-            pairs.Add(pair);
-        }
-
-        for (var i = 0; i < waiting.Count;)
-        {
-            if (waiting[i].ReadyAt <= now && Fits(waiting[i]))
+            var size = pairs.Peek().Json.Length + (taken.Count > 0 ? 1 : 0);
+            if (bytes + size > MaxBodyBytes)
             {
-                Add(waiting[i]);
-                waiting.RemoveAt(i);
+                break;
             }
-            else
-            {
-                i++;
-            }
-        }
 
-        while (fresh.Count > 0 && Fits(fresh.Peek()))
-        {
-            Add(fresh.Dequeue());
+            bytes += size;
+            taken.Add(pairs.Dequeue());
         }
-
-        return pairs;
     }
 
     /// <summary>
@@ -392,7 +357,7 @@ public sealed class RelaySender : IBatchSender, IDisposable
                         return (ReplyKind.Answers, read.Answers, read.RetryAfter);
                     }
 
-                    _logger.LogWarning("Finly's relay answered a push request with an answer it can't read, so every pair is sent again");
+                    _logger.LogWarning("Finly's relay answered a push request with an answer it can't read, so every pair is sent again later");
                     return (ReplyKind.AgainAll, null, TransientRetryAfter);
                 case 404:
                     _logger.LogWarning("Finly's relay doesn't serve this plugin's push route, so the batch isn't sent");
@@ -403,14 +368,14 @@ public sealed class RelaySender : IBatchSender, IDisposable
                 default:
                     // A 5xx (Cloudflare's 1102 among them), Cloudflare's 429 or 1027, a redirect, which is never
                     // followed, and anything else: not the pairs' fault.
-                    _logger.LogWarning("Finly's relay answered a push request with {Status}, so every pair is sent again", status);
+                    _logger.LogWarning("Finly's relay answered a push request with {Status}, so every pair is sent again later", status);
                     return (ReplyKind.AgainAll, null, TransientRetryAfter);
             }
         }
         catch (Exception e) when (!cancellationToken.IsCancellationRequested)
         {
             // No connection, a timeout, an answer too long to read: every pair is sent again.
-            _logger.LogWarning("Finly couldn't reach its relay, so every pair is sent again: {Kind}", e.GetType().Name);
+            _logger.LogWarning("Finly couldn't reach its relay, so every pair is sent again later: {Kind}", e.GetType().Name);
             return (ReplyKind.AgainAll, null, TransientRetryAfter);
         }
     }
@@ -458,29 +423,21 @@ public sealed class RelaySender : IBatchSender, IDisposable
         return body.ToArray();
     }
 
-    private static DateTimeOffset Later(DateTimeOffset a, DateTimeOffset b) => a > b ? a : b;
-
     private static DateTimeOffset Earlier(DateTimeOffset a, DateTimeOffset b) => a < b ? a : b;
 
-    /// <summary>One delivery's pair, sealed once and sent as is each time.</summary>
+    /// <summary>One delivery's pair, sealed once.</summary>
     private sealed class Pair
     {
-        public Pair(int index, byte[] json)
+        public Pair(Delivery delivery, byte[] json)
         {
-            Index = index;
+            Delivery = delivery;
             Json = json;
         }
 
-        /// <summary>Gets the delivery's place in the batch.</summary>
-        public int Index { get; }
+        /// <summary>Gets the delivery it was sealed for.</summary>
+        public Delivery Delivery { get; }
 
         /// <summary>Gets the pair as JSON.</summary>
         public byte[] Json { get; }
-
-        /// <summary>Gets or sets how many times it has been sent again.</summary>
-        public int Resends { get; set; }
-
-        /// <summary>Gets or sets when it may be sent again.</summary>
-        public DateTimeOffset ReadyAt { get; set; }
     }
 }

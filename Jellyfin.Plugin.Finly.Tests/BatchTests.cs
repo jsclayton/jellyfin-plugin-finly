@@ -675,6 +675,38 @@ public sealed class BatchTests : IDisposable
     }
 
     [Fact]
+    public async Task AnswerTheRelayDidntGiveClearsNoStrike()
+    {
+        var annPhone = _server.Subscribe(_server.Person("ann"), "ann-phone");
+        _server.Subscribe(_server.Person("bea"), "bea-phone");
+        DeliveryOutcome AgainForAnn(Delivery d) => d.Subscription.Handle == annPhone.Handle ? DeliveryOutcome.Again : DeliveryOutcome.Accepted;
+
+        // A strike.
+        _server.Sender.Answer = AgainForAnn;
+        _server.Add(_server.Movie(_server.Movies, "PG"));
+        await _server.Quiet();
+
+        // Half a day on, the sender itself drops ann's blob (the relay refused the request whole). That says
+        // nothing about whether her pushes get through.
+        _server.Advance(TimeSpan.FromHours(12));
+        _server.Sender.FromRelay = false;
+        _server.Sender.Answer = _ => DeliveryOutcome.Refused;
+        _server.Add(_server.Movie(_server.Movies, "PG"));
+        await _server.Quiet();
+        Assert.Null(_server.Batcher.NextSlot);
+
+        // A strike a day after the first parks her: nothing cleared the first.
+        _server.Time.Now += TimeSpan.FromHours(12) - Burst.QuietWait - Burst.QuietWait;
+        _server.Sender.FromRelay = true;
+        _server.Sender.Answer = AgainForAnn;
+        _server.Add(_server.Movie(_server.Movies, "PG"));
+        await _server.Quiet();
+
+        Assert.Single(_server.BatcherLogger.Entries, e => e.Message.StartsWith("Finly parked", StringComparison.Ordinal));
+        Assert.Equal(_server.Time.Now + Parking.Gap, _server.Batcher.NextSlot);
+    }
+
+    [Fact]
     public async Task SenderThatThrowsSendsNothingAndKeepsTheTitles()
     {
         _server.Subscribe(_server.Person("ann"), "ann-phone");

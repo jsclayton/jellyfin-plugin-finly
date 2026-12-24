@@ -247,6 +247,43 @@ public sealed class SendAgainTests : IDisposable
     }
 
     [Theory]
+    [InlineData("the sign-in ended")]
+    [InlineData("the user was disabled")]
+    [InlineData("sending was turned off")]
+    public async Task PairThatMayNoLongerBeSentAfterItsWaitInLineIsntSent(string what)
+    {
+        var ann = _server.Person("ann");
+        Subscribe(ann, "ann-phone");
+        _relay.Answer = r => FakeRelay.Answers(r.Pairs.Select(_ => "again"), retryAfter: 5);
+
+        // The run waits its 5 seconds in line.
+        _server.Add(_server.Movie(_server.Movies, "PG"));
+        _server.Advance(Burst.QuietWait);
+        var run = _server.Tick();
+        Assert.False(await _server.Time.RunUpTo(run, TimeSpan.FromSeconds(4)));
+        Assert.Single(_relay.Requests);
+
+        switch (what)
+        {
+            case "the sign-in ended":
+                _server.Devices.Rows.Clear();
+                break;
+            case "the user was disabled":
+                ann.SetPermission(PermissionKind.IsDisabled, true);
+                break;
+            default:
+                _server.Configuration.Enabled = false;
+                break;
+        }
+
+        // The same checks as at any send: nothing more is sent, and nothing is kept.
+        await _server.Run(run);
+        Assert.Single(_relay.Requests);
+        Assert.Null(_server.Batcher.NextSlot);
+        Assert.Equal(what == "the sign-in ended" ? 0 : 1, _server.Subscriptions.Count);
+    }
+
+    [Theory]
     [InlineData("a 503")]
     [InlineData("no connection")]
     [InlineData("an answer it can't read")]

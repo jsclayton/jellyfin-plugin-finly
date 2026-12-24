@@ -138,6 +138,9 @@ internal sealed class NewsServer : IDisposable
 
     private readonly TestServer _server;
     private readonly List<Task> _runs = new();
+
+    // Whether the sender is the plugin's own, whose requests wait for each other.
+    private readonly bool _waits;
     private int _rows;
 
     /// <summary>Initializes a new instance of the <see cref="NewsServer"/> class.</summary>
@@ -165,6 +168,7 @@ internal sealed class NewsServer : IDisposable
             _ => throw new NotSupportedException(m.Name),
         });
 
+        _waits = sender is not null;
         Batcher = new Batcher(_server.Subscriptions, Library.Manager, Users, sender?.Invoke(_server.Settings, Time) ?? Sender, _server.Settings, Time, BatcherLogger);
         Listener = new NewContentListener(Library.Manager, Batcher, Time, Logger);
         Listener.StartAsync(CancellationToken.None).GetAwaiter().GetResult();
@@ -276,14 +280,25 @@ internal sealed class NewsServer : IDisposable
 
     public void Advance(TimeSpan by) => Time.Now += by;
 
-    /// <summary>The timer fires, as Jellyfin's would.</summary>
-    public Task Tick() => Listener.TickAsync();
+    /// <summary>
+    /// The timer fires, as Jellyfin's would. With the recording sender, a run has nothing to wait for: one that
+    /// waits anyway fails the test, where awaiting it would hang.
+    /// </summary>
+    public Task Tick() => _waits ? Listener.TickAsync() : NoWait(Listener.TickAsync());
 
     /// <summary>The adds go quiet: the quiet wait passes and the timer fires.</summary>
     public Task Quiet()
     {
         Advance(Burst.QuietWait);
         return Tick();
+    }
+
+    private async Task NoWait(Task run)
+    {
+        if (!await Time.RunUpTo(run, TimeSpan.Zero))
+        {
+            throw new InvalidOperationException("The run waits for " + Time.Next(t => t.IsWait)?.Length + ", and nothing in this test moves the clock.");
+        }
     }
 
     /// <summary>Runs a task to its end, firing each of its waits, however long (<see cref="QueueTime.Run(Task, Func{bool}?)"/>).</summary>

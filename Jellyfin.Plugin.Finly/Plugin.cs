@@ -90,7 +90,11 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
         }
         catch (Exception e)
         {
-            _logger.LogError(e, "Finly couldn't delete its subscriptions file while being uninstalled");
+            // Every file was tried. One line for each that is still there.
+            foreach (var failure in e is AggregateException many ? many.InnerExceptions : (IReadOnlyList<Exception>)[e])
+            {
+                _logger.LogError(failure, "Finly couldn't delete its subscriptions file while being uninstalled");
+            }
         }
 
         base.OnUninstalling();

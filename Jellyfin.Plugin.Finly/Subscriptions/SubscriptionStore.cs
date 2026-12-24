@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -49,33 +50,74 @@ public sealed class SubscriptionStore
     private string UnreadFilePath => Path.Combine(_folder(), UnreadFileName);
 
     /// <summary>
-    /// Deletes the subscriptions file in a data folder, whichever version wrote it, and what is kept beside it.
+    /// Deletes the subscriptions file in a data folder, whichever version wrote it, and what is kept beside it, then
+    /// the folder if it is empty. A file that can't be deleted doesn't stop the others from being tried.
     /// </summary>
     /// <param name="folder">The plugin's data folder.</param>
+    /// <exception cref="IOException">One file or the folder couldn't be deleted.</exception>
+    /// <exception cref="UnauthorizedAccessException">The server may not delete one file or the folder.</exception>
+    /// <exception cref="AggregateException">More than one couldn't be deleted: each failure is in it.</exception>
     public static void DeleteIn(string folder)
     {
-        if (!Directory.Exists(folder))
+        var path = Path.Combine(folder, FileName);
+        var failures = new List<Exception>();
+
+        // The file moved aside comes after the file itself: one moved aside meanwhile is deleted here, and none can
+        // be moved after. Nothing asks first whether the folder is there: a folder that can't be reached would
+        // answer no, and its files would count as deleted.
+        foreach (var file in new[] { path, path + ".new", Path.Combine(folder, UnreadFileName) })
         {
-            return;
+            try
+            {
+                File.Delete(file);
+            }
+            catch (DirectoryNotFoundException)
+            {
+                // No folder, so no file.
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                failures.Add(e);
+            }
         }
 
-        var path = Path.Combine(folder, FileName);
-        File.Delete(path);
-        File.Delete(path + ".new");
-
-        // After the file itself: a file moved aside meanwhile is deleted here, and none can be moved after.
-        File.Delete(Path.Combine(folder, UnreadFileName));
-        if (!Directory.EnumerateFileSystemEntries(folder).Any())
+        // A file that couldn't be deleted is still in the folder.
+        if (failures.Count == 0)
         {
-            Directory.Delete(folder);
+            try
+            {
+                if (!Directory.EnumerateFileSystemEntries(folder).Any())
+                {
+                    Directory.Delete(folder);
+                }
+            }
+            catch (DirectoryNotFoundException)
+            {
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                failures.Add(e);
+            }
+        }
+
+        if (failures.Count == 1)
+        {
+            ExceptionDispatchInfo.Throw(failures[0]);
+        }
+        else if (failures.Count > 1)
+        {
+            throw new AggregateException(failures);
         }
     }
 
-    /// <summary>Reads the file. A missing file, or a retired store, is no subscriptions.</summary>
+    /// <summary>
+    /// Reads the file. Only a file that isn't there, or a retired store, is no subscriptions: a file that may be
+    /// there but can't be reached now is an error, so nothing takes it for a server with no file and writes over it.
+    /// </summary>
     /// <returns>The subscriptions.</returns>
     /// <exception cref="UnreadableFileException">The file isn't one this plugin can read. It is still in place.</exception>
     /// <exception cref="IOException">The file couldn't be read now.</exception>
-    /// <exception cref="UnauthorizedAccessException">The server may not read the file.</exception>
+    /// <exception cref="UnauthorizedAccessException">The server may not read the file, or search its folder.</exception>
     public IReadOnlyList<Subscription> Load()
     {
         if (IsRetired)
@@ -83,13 +125,23 @@ public sealed class SubscriptionStore
             return Array.Empty<Subscription>();
         }
 
-        var path = FilePath;
-        if (!File.Exists(path))
+        // Never ask first whether the file exists: that answers no for a folder that can't be searched, too.
+        FileStream stream;
+        try
+        {
+            stream = File.OpenRead(FilePath);
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
         {
             return Array.Empty<Subscription>();
         }
 
-        var rows = ReadRows(path);
+        List<RowModel?> rows;
+        using (stream)
+        {
+            rows = ReadRows(stream);
+        }
+
         var subscriptions = new List<Subscription>(rows.Count);
         foreach (var row in rows)
         {
@@ -173,13 +225,12 @@ public sealed class SubscriptionStore
     /// <summary>
     /// Reads the file's rows. The version is judged before them: a later version's rows may be nothing this one knows.
     /// </summary>
-    private static List<RowModel?> ReadRows(string path)
+    private static List<RowModel?> ReadRows(FileStream stream)
     {
         // An exception from the parser can quote the file, so only its kind is kept.
         JsonDocument json;
         try
         {
-            using var stream = File.OpenRead(path);
             json = JsonDocument.Parse(stream);
         }
         catch (JsonException)

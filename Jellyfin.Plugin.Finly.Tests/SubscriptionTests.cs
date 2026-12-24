@@ -477,6 +477,77 @@ public sealed class SubscriptionTests : IDisposable
         Assert.Equal("ann-phone", Assert.Single(_server.Store.Load()).DeviceId);
     }
 
+    /// <param name="content">The file, or <c>null</c> for a good one with Ann's phone in it.</param>
+    [ClosedFolderTheory]
+    [InlineData(null)]
+    [InlineData(Files.Later)]
+    [InlineData(Files.BadRow)]
+    public async Task FolderThatCannotBeSearchedForAMomentLosesNoFile(string? content)
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.Devices.SignIn(Ann, "ann-ipad", 2, "t2");
+        _server.AsSignIn("t1");
+        if (content is null)
+        {
+            await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+            _server.Restart();
+        }
+        else
+        {
+            _server.RestartWithFile(content);
+        }
+
+        var before = _server.FolderContents();
+
+        // Whether the file is there can't be told: every call fails, and none takes it for a server with no file.
+        using (new ClosedFolder(_server.Folder))
+        {
+            await AssertCannotRead(() => _server.Info());
+            await AssertCannotRead(() => _server.Put(TestServer.Handle(), TestServer.Key(), 1));
+            await AssertCannotRead(() => _server.Delete());
+            await AssertCannotRead(() => Task.Run(() => _server.Subscriptions.Prune()));
+            await AssertCannotRead(() => Task.Run(() => _server.Admin()));
+        }
+
+        Assert.Equal(before, _server.FolderContents());
+
+        // The next call reads the file, and a register changes only what it may.
+        _server.AsSignIn("t2");
+        var put = await _server.Put(TestServer.Handle(8), TestServer.Key(), 1);
+        switch (content)
+        {
+            case null:
+                Assert.Equal(200, put.Status);
+                Assert.Equal(new[] { "ann-phone", "ann-ipad" }, _server.Store.Load().Select(s => s.DeviceId));
+                Assert.Single(_server.FolderContents());
+                break;
+            case Files.Later:
+                Assert.Equal("disabled", put.Error);
+                Assert.Equal(before, _server.FolderContents());
+                break;
+            default:
+                Assert.Equal(200, put.Status);
+                Assert.Equal(content, File.ReadAllText(_server.UnreadPath));
+                Assert.Equal("ann-ipad", Assert.Single(_server.Store.Load()).DeviceId);
+                break;
+        }
+
+        static async Task AssertCannotRead(Func<Task> call)
+        {
+            var e = await Record.ExceptionAsync(call);
+            Assert.True(e is IOException or UnauthorizedAccessException, "expected an I/O error, got " + (e?.GetType().Name ?? "an answer"));
+        }
+    }
+
+    [Fact]
+    public void FileThatIsNotThereIsNoSubscriptions()
+    {
+        // The folder with no file, as on a server where nobody has registered, and no folder at all.
+        Assert.Empty(_server.Store.Load());
+        Assert.Empty(new SubscriptionStore(() => Path.Combine(_server.Folder, "not-yet")).Load());
+        Assert.Empty(_server.FolderContents());
+    }
+
     [Fact]
     public async Task NothingIsWrittenAfterThePluginIsUninstalled()
     {
@@ -542,6 +613,32 @@ public sealed class SubscriptionTests : IDisposable
 
         Assert.False(File.Exists(_server.Store.FilePath));
         Assert.False(Directory.Exists(_server.Folder));
+    }
+
+    [Fact]
+    public void UninstallTriesEveryFileAndThenSaysWhichCouldNotBeDeleted()
+    {
+        // Folders where two of the files should be: deleting either as a file fails.
+        Directory.CreateDirectory(Path.Combine(_server.Store.FilePath, "inside"));
+        Directory.CreateDirectory(Path.Combine(_server.Store.FilePath + ".new", "inside"));
+        File.WriteAllText(_server.UnreadPath, Files.BadRow);
+
+        var e = Assert.Throws<AggregateException>(() => SubscriptionStore.DeleteIn(_server.Folder));
+
+        Assert.Equal(2, e.InnerExceptions.Count);
+        Assert.False(File.Exists(_server.UnreadPath));
+    }
+
+    [Fact]
+    public void UninstallThatCannotDeleteOneFileFailsAsThatDeleteDid()
+    {
+        Directory.CreateDirectory(Path.Combine(_server.UnreadPath, "inside"));
+        _server.Store.Save(Array.Empty<Subscription>());
+
+        var e = Record.Exception(() => SubscriptionStore.DeleteIn(_server.Folder));
+
+        Assert.True(e is IOException or UnauthorizedAccessException, "expected an I/O error, got " + e);
+        Assert.False(File.Exists(_server.Store.FilePath));
     }
 
     [Fact]

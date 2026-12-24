@@ -131,6 +131,64 @@ public sealed class PluginTests : IDisposable
         Assert.Equal(LogLevel.Error, Assert.Single(_logger.Entries).Level);
     }
 
+    [Theory]
+    [InlineData(SubscriptionStore.FileName)]
+    [InlineData(SubscriptionStore.FileName + ".new")]
+    [InlineData(SubscriptionStore.UnreadFileName)]
+    public void UninstallingDeletesTheOtherFilesWhenOneCannotBeDeleted(string stuck)
+    {
+        var folder = _plugin.DataFolderPath;
+        Directory.CreateDirectory(folder);
+        foreach (var name in new[] { SubscriptionStore.FileName, SubscriptionStore.FileName + ".new", SubscriptionStore.UnreadFileName })
+        {
+            if (name == stuck)
+            {
+                // A folder where the file should be: deleting it as a file fails.
+                Directory.CreateDirectory(Path.Combine(folder, name, "inside"));
+            }
+            else
+            {
+                File.WriteAllText(Path.Combine(folder, name), Files.BadRow);
+            }
+        }
+
+        _plugin.OnUninstalling();
+
+        Assert.Equal(new[] { stuck }, Directory.EnumerateFileSystemEntries(folder).Select(Path.GetFileName));
+        Assert.True(_plugin.IsRetired);
+        Assert.Equal(LogLevel.Error, Assert.Single(_logger.Entries).Level);
+    }
+
+    [Fact]
+    public void UninstallingLogsEachFileItCannotDelete()
+    {
+        var folder = _plugin.DataFolderPath;
+        Directory.CreateDirectory(Path.Combine(folder, SubscriptionStore.FileName, "inside"));
+        Directory.CreateDirectory(Path.Combine(folder, SubscriptionStore.UnreadFileName, "inside"));
+
+        _plugin.OnUninstalling();
+
+        Assert.Equal(2, _logger.Entries.Count);
+        Assert.All(_logger.Entries, entry => Assert.Equal(LogLevel.Error, entry.Level));
+        Assert.All(_logger.Entries, entry => Assert.True(entry.Exception is IOException or UnauthorizedAccessException));
+    }
+
+    [ClosedFolderFact]
+    public void UninstallingSaysSoWhenItsFolderCannotBeReached()
+    {
+        // The plugins folder is closed: whether the data folder is there can't be told, so nothing counts as deleted.
+        new SubscriptionStore(() => _plugin.DataFolderPath).Save(Array.Empty<Subscription>());
+        using (new ClosedFolder(Path.GetDirectoryName(_plugin.DataFolderPath)!))
+        {
+            _plugin.OnUninstalling();
+        }
+
+        Assert.True(_plugin.IsRetired);
+        Assert.NotEmpty(_logger.Entries);
+        Assert.All(_logger.Entries, entry => Assert.Equal(LogLevel.Error, entry.Level));
+        Assert.True(File.Exists(Path.Combine(_plugin.DataFolderPath, SubscriptionStore.FileName)));
+    }
+
     [Fact]
     public void UninstallingWithNoDataFolderIsFine()
     {

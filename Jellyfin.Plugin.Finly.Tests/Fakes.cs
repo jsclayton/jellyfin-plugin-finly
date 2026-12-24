@@ -364,3 +364,55 @@ internal sealed class RecordingLogger<T> : ILogger<T>
     public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
         Entries.Add((logLevel, formatter(state, exception), exception));
 }
+
+/// <summary>
+/// A test that closes a folder with its Unix mode. Skipped on Windows, which has no such mode, and as root,
+/// who may search any folder.
+/// </summary>
+internal sealed class ClosedFolderFactAttribute : FactAttribute
+{
+    public ClosedFolderFactAttribute()
+    {
+        Skip = ClosedFolder.WhyNot;
+    }
+}
+
+/// <summary>As <see cref="ClosedFolderFactAttribute"/>, for a theory.</summary>
+internal sealed class ClosedFolderTheoryAttribute : TheoryAttribute
+{
+    public ClosedFolderTheoryAttribute()
+    {
+        Skip = ClosedFolder.WhyNot;
+    }
+}
+
+/// <summary>A folder nobody may search for a while, so nothing in it can be reached.</summary>
+internal sealed class ClosedFolder : IDisposable
+{
+    private readonly string _path;
+    private readonly UnixFileMode _mode;
+
+    public ClosedFolder(string path)
+    {
+        _path = path;
+        if (!OperatingSystem.IsWindows())
+        {
+            _mode = File.GetUnixFileMode(path);
+            File.SetUnixFileMode(path, UnixFileMode.None);
+        }
+    }
+
+    /// <summary>Gets why a folder can't be closed here, or <c>null</c> when it can.</summary>
+    public static string? WhyNot =>
+        OperatingSystem.IsWindows() ? "Windows has no Unix modes"
+        : Environment.IsPrivilegedProcess ? "root may search a closed folder"
+        : null;
+
+    public void Dispose()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(_path, _mode);
+        }
+    }
+}

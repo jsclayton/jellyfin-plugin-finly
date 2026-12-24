@@ -227,14 +227,233 @@ public sealed class SubscriptionTests : IDisposable
         Assert.True(File.Exists(Path.Combine(folder, SubscriptionStore.FileName)));
     }
 
-    [Fact]
-    public void UnreadableFileStartsEmptyWithoutThrowing()
+    /// <summary>Every file this version refuses, but one from a later version.</summary>
+    public static TheoryData<string> UnreadableFiles() => new()
     {
-        File.WriteAllText(_server.Store.FilePath, "{ not json");
+        Files.BadRow,
+        Files.NotJson,
+        string.Empty,
+        "null",
+        "[]",
+        """{"subscriptions":[]}""",
+        """{"version":0,"subscriptions":[]}""",
+        """{"version":-2,"subscriptions":[]}""",
+        """{"version":"2","subscriptions":[]}""",
+        """{"version":null,"subscriptions":[]}""",
+        """{"version":1}""",
+        """{"version":1,"subscriptions":null}""",
+        """{"version":1,"subscriptions":[null]}""",
+        """{"version":1,"subscriptions":[{"userId":7}]}""",
+
+        // Cut short, a later version's file is only a damaged one.
+        """{"version":2,"subscriptions":[""",
+    };
+
+    [Theory]
+    [MemberData(nameof(UnreadableFiles))]
+    public async Task UnreadableFileIsKeptBesideTheNewOne(string content)
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.AsSignIn("t1");
+        _server.RestartWithFile(content);
+
+        Assert.Equal(200, (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Status);
+
+        Assert.Equal(content, File.ReadAllText(_server.UnreadPath));
+        Assert.Equal("ann-phone", Assert.Single(_server.Store.Load()).DeviceId);
+        Assert.Equal(2, _server.FolderContents().Count);
+
+        // It is an ordinary server from then on.
+        _server.Restart();
+        Assert.Equal(1, _server.Subscriptions.Count);
+        Assert.Equal(content, File.ReadAllText(_server.UnreadPath));
+    }
+
+    [Fact]
+    public void UnreadableFileWithBytesThatAreNoTextIsKeptToo()
+    {
+        // Invalid UTF-8 inside a string: the damage a disk does.
+        var bytes = "{\"version\":1,\"subscriptions\":[{\"deviceId\":\"\u0001\"}]}"u8.ToArray();
+        bytes[Array.IndexOf(bytes, (byte)1)] = 0xFF;
+        File.WriteAllBytes(_server.Store.FilePath, bytes);
         _server.Restart();
 
         Assert.Equal(0, _server.Subscriptions.Count);
-        Assert.Throws<InvalidDataException>(() => _server.Store.Load());
+        Assert.Equal(bytes, File.ReadAllBytes(_server.UnreadPath));
+    }
+
+    [Fact]
+    public void UnreadableFileIsMovedAsideWhenItIsReadWithItsMode()
+    {
+        File.WriteAllText(_server.Store.FilePath, Files.BadRow);
+        var mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead;
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(_server.Store.FilePath, mode);
+        }
+
+        _server.Restart();
+
+        // Only a read, no change: the file is out of the way before anything could be written.
+        Assert.Equal(0, _server.Subscriptions.Count);
+
+        Assert.False(File.Exists(_server.Store.FilePath));
+        Assert.Equal(Files.BadRow, File.ReadAllText(_server.UnreadPath));
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(mode, File.GetUnixFileMode(_server.UnreadPath));
+        }
+    }
+
+    [Fact]
+    public void AskingWhetherAnUnreadableFileIsKeptReadsTheFileFirst()
+    {
+        _server.RestartWithFile(Files.BadRow);
+
+        Assert.True(_server.Subscriptions.HasUnreadFile);
+    }
+
+    [Fact]
+    public void RetiredStoreMovesNothingAside()
+    {
+        File.WriteAllText(_server.Store.FilePath, Files.BadRow);
+        var before = _server.FolderContents();
+
+        new SubscriptionStore(() => _server.Folder, () => true).MoveAside();
+
+        Assert.Equal(before, _server.FolderContents());
+    }
+
+    [Fact]
+    public async Task OnlyTheNewestUnreadableFileIsKept()
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.AsSignIn("t1");
+        _server.RestartWithFile(Files.BadRow);
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+
+        _server.RestartWithFile(Files.NotJson);
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+
+        Assert.Equal(Files.NotJson, File.ReadAllText(_server.UnreadPath));
+        Assert.Equal("ann-phone", Assert.Single(_server.Store.Load()).DeviceId);
+        Assert.Equal(2, _server.FolderContents().Count);
+    }
+
+    [Fact]
+    public async Task NothingIsWrittenOverAnUnreadableFileThatCannotBeMoved()
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.AsSignIn("t1");
+
+        // A folder in the way: the rename fails.
+        Directory.CreateDirectory(Path.Combine(_server.UnreadPath, "inside"));
+        _server.RestartWithFile(Files.BadRow);
+        var before = _server.FolderContents();
+
+        await AssertCannotMove(() => _server.Info());
+        await AssertCannotMove(() => _server.Put(TestServer.Handle(), TestServer.Key(), 1));
+        await AssertCannotMove(() => _server.Delete());
+        await AssertCannotMove(() => Task.Run(() => _server.Subscriptions.Prune()));
+        Assert.Equal(before, _server.FolderContents());
+
+        // The next call that can move it goes on.
+        Directory.Delete(_server.UnreadPath, true);
+        Assert.Equal(200, (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Status);
+        Assert.Equal(Files.BadRow, File.ReadAllText(_server.UnreadPath));
+        Assert.Equal("ann-phone", Assert.Single(_server.Store.Load()).DeviceId);
+
+        static async Task AssertCannotMove(Func<Task> call)
+        {
+            var e = await Record.ExceptionAsync(call);
+            Assert.True(e is IOException or UnauthorizedAccessException, "expected an I/O error, got " + e);
+        }
+    }
+
+    [Theory]
+    [InlineData(Files.Later)]
+    [InlineData("""{"version":2,"subscriptions":[]}""")]
+    [InlineData("""{"subscriptions":[],"version":2.5}""")]
+    [InlineData("""{"version":99999999999999999999}""")]
+    public async Task FileFromALaterVersionIsNeverTouched(string content)
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.AsSignIn("t1");
+        _server.RestartWithFile(content);
+
+        // Also what a crash and an earlier unreadable file left there.
+        File.WriteAllText(_server.Store.FilePath + ".new", "{ half a fi");
+        File.WriteAllText(_server.UnreadPath, Files.NotJson);
+        var before = _server.FolderContents();
+
+        for (var start = 0; start < 2; start++)
+        {
+            var put = await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+            Assert.Equal(503, put.Status);
+            Assert.Equal("disabled", put.Error);
+            Assert.False((await _server.Info()).Json.GetProperty("enabled").GetBoolean());
+            Assert.Equal(503, (await _server.Delete()).Status);
+            Assert.Equal(200, (await _server.Admin(true)).Status);
+
+            // Calls that reach the service some other way.
+            Assert.Null(_server.Subscriptions.Register(new SignIn(Ann, "ann-phone", 1), "handle", TestServer.Key(), 1));
+            _server.Subscriptions.Delete(new Subscription(Ann, "ann-phone", 1, "handle", TestServer.Key(), 1, _server.Time.Now, _server.Time.Now));
+
+            // The daily sweep, and a user deleted: their device rows go.
+            using var sweeper = new SubscriptionSweeper(() => _server.Subscriptions.Prune(), new ThrowingLogger());
+            sweeper.Tick();
+            _server.Devices.Rows.Clear();
+            sweeper.Tick();
+            _server.Time.Now = _server.Time.Now.AddDays(61);
+            Assert.Empty(_server.Subscriptions.Prune());
+            Assert.Equal(0, _server.Subscriptions.Count);
+
+            Assert.Equal(before, _server.FolderContents());
+            _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+            _server.Restart();
+        }
+    }
+
+    [Fact]
+    public async Task FileFromALaterVersionHoldsUntilTheServerRestarts()
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.AsSignIn("t1");
+        _server.RestartWithFile(Files.Later);
+        Assert.Equal(503, (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Status);
+
+        // The file goes while the server runs: nothing changes until a restart.
+        File.Delete(_server.Store.FilePath);
+        Assert.Equal("disabled", (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Error);
+        Assert.False((await _server.Info()).Json.GetProperty("enabled").GetBoolean());
+        Assert.Empty(_server.FolderContents());
+
+        _server.Restart();
+        Assert.Equal(200, (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Status);
+    }
+
+    [Theory]
+    [InlineData(Files.Later)]
+    [InlineData(Files.BadRow)]
+    [InlineData(Files.NotJson)]
+    public async Task OneLineIsLoggedForAFileThatCannotBeReadWithTheKindOnly(string content)
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.AsSignIn("t1");
+        _server.RestartWithFile(content);
+
+        await _server.Info();
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+        _server.Subscriptions.Prune();
+        _server.Admin();
+
+        var (level, message, exception) = Assert.Single(_server.SubscriptionsLogger.Entries);
+        Assert.Equal(LogLevel.Warning, level);
+        Assert.Null(exception);
+        Assert.DoesNotContain("secret", message, StringComparison.Ordinal);
+        Assert.DoesNotContain(_server.Folder, message, StringComparison.Ordinal);
+        Assert.DoesNotContain("BytePosition", message, StringComparison.Ordinal);
+        Assert.Equal(content == Files.Later, message.Contains("later version", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -256,6 +475,190 @@ public sealed class SubscriptionTests : IDisposable
         // The next call reads it.
         Assert.True((await _server.Info()).Json.GetProperty("subscription").GetProperty("registered").GetBoolean());
         Assert.Equal("ann-phone", Assert.Single(_server.Store.Load()).DeviceId);
+    }
+
+    /// <param name="content">The file, or <c>null</c> for a good one with Ann's phone in it.</param>
+    [ClosedFolderTheory]
+    [InlineData(null)]
+    [InlineData(Files.Later)]
+    [InlineData(Files.BadRow)]
+    public async Task FolderThatCannotBeSearchedForAMomentLosesNoFile(string? content)
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.Devices.SignIn(Ann, "ann-ipad", 2, "t2");
+        _server.AsSignIn("t1");
+        if (content is null)
+        {
+            await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+            _server.Restart();
+        }
+        else
+        {
+            _server.RestartWithFile(content);
+        }
+
+        var before = _server.FolderContents();
+
+        // Whether the file is there can't be told: every call fails, and none takes it for a server with no file.
+        using (new ClosedFolder(_server.Folder))
+        {
+            await AssertCannotRead(() => _server.Info());
+            await AssertCannotRead(() => _server.Put(TestServer.Handle(), TestServer.Key(), 1));
+            await AssertCannotRead(() => _server.Delete());
+            await AssertCannotRead(() => Task.Run(() => _server.Subscriptions.Prune()));
+            await AssertCannotRead(() => Task.Run(() => _server.Admin()));
+        }
+
+        Assert.Equal(before, _server.FolderContents());
+
+        // The next call reads the file, and a register changes only what it may.
+        _server.AsSignIn("t2");
+        var put = await _server.Put(TestServer.Handle(8), TestServer.Key(), 1);
+        switch (content)
+        {
+            case null:
+                Assert.Equal(200, put.Status);
+                Assert.Equal(new[] { "ann-phone", "ann-ipad" }, _server.Store.Load().Select(s => s.DeviceId));
+                Assert.Single(_server.FolderContents());
+                break;
+            case Files.Later:
+                Assert.Equal("disabled", put.Error);
+                Assert.Equal(before, _server.FolderContents());
+                break;
+            default:
+                Assert.Equal(200, put.Status);
+                Assert.Equal(content, File.ReadAllText(_server.UnreadPath));
+                Assert.Equal("ann-ipad", Assert.Single(_server.Store.Load()).DeviceId);
+                break;
+        }
+    }
+
+    private static async Task AssertCannotRead(Func<Task> call)
+    {
+        var e = await Record.ExceptionAsync(call);
+        Assert.True(e is IOException or UnauthorizedAccessException, "expected an I/O error, got " + (e?.GetType().Name ?? "an answer"));
+    }
+
+    private async Task<bool> IsRegistered() =>
+        (await _server.Info()).Json.GetProperty("subscription").GetProperty("registered").GetBoolean();
+
+    [Fact]
+    public async Task PluginsFolderThatIsAwayAtTheFirstReadLosesNoFile()
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.Devices.SignIn(Ann, "ann-ipad", 2, "t2");
+        _server.AsSignIn("t1");
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+        _server.Restart();
+
+        // No data folder, and no plugins folder to hold it: not a server where nobody has registered.
+        var plugins = Path.GetDirectoryName(_server.Folder)!;
+        using (new FolderAway(plugins))
+        {
+            await AssertCannotRead(() => _server.Info());
+            await AssertCannotRead(() => _server.Put(TestServer.Handle(), TestServer.Key(), 1));
+            await AssertCannotRead(() => _server.Delete());
+            await AssertCannotRead(() => Task.Run(() => _server.Subscriptions.Prune()));
+            await AssertCannotRead(() => Task.Run(() => _server.Admin()));
+            Assert.False(Directory.Exists(plugins));
+        }
+
+        _server.AsSignIn("t2");
+        Assert.Equal(200, (await _server.Put(TestServer.Handle(8), TestServer.Key(), 1)).Status);
+        Assert.Equal(new[] { "ann-phone", "ann-ipad" }, _server.Store.Load().Select(s => s.DeviceId));
+    }
+
+    [Fact]
+    public async Task SaveWhileThePluginsFolderIsAwayMakesNothingAndLosesNothing()
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.Devices.SignIn(Ann, "ann-ipad", 2, "t2");
+        _server.AsSignIn("t1");
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+        _server.Restart();
+        Assert.True(await IsRegistered());
+
+        // The file is read, then its disk goes: the save fails, and no new file is made where the disk was.
+        var plugins = Path.GetDirectoryName(_server.Folder)!;
+        _server.AsSignIn("t2");
+        using (new FolderAway(plugins))
+        {
+            await AssertCannotRead(() => _server.Put(TestServer.Handle(8), TestServer.Key(), 1));
+            Assert.False(Directory.Exists(plugins));
+        }
+
+        // The app was told the register failed, and the plugin agrees with its file.
+        Assert.False(await IsRegistered());
+        Assert.Equal(200, (await _server.Put(TestServer.Handle(8), TestServer.Key(), 1)).Status);
+        Assert.Equal(new[] { "ann-phone", "ann-ipad" }, _server.Store.Load().Select(s => s.DeviceId));
+    }
+
+    [Fact]
+    public async Task SaveThatFailsLeavesThePluginWithWhatItsFileHolds()
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.Devices.SignIn(Ann, "ann-ipad", 2, "t2");
+        _server.AsSignIn("t1");
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+        var before = _server.FolderContents();
+
+        // A folder where each save writes its new file: every save fails.
+        var blocked = Path.Combine(_server.Store.FilePath + ".new", "inside");
+        Directory.CreateDirectory(blocked);
+
+        // A register that failed isn't a subscription, and a remove that failed still is one.
+        _server.AsSignIn("t2");
+        await AssertCannotRead(() => _server.Put(TestServer.Handle(8), TestServer.Key(), 1));
+        Assert.False(await IsRegistered());
+        _server.AsSignIn("t1");
+        await AssertCannotRead(() => _server.Delete());
+        Assert.True(await IsRegistered());
+        Assert.Equal(1, _server.Subscriptions.Count);
+
+        Directory.Delete(Path.GetDirectoryName(blocked)!, true);
+        Assert.Equal(before, _server.FolderContents());
+
+        // The app asks again, and this time the removal is in the file.
+        Assert.Equal(204, (await _server.Delete()).Status);
+        Assert.Empty(_server.Store.Load());
+    }
+
+    [Fact]
+    public async Task FirstRunWithNoDataFolderRegistersAndMakesOnlyThatFolder()
+    {
+        // A new server: Jellyfin has made its plugins folder, and the plugin's data folder isn't there yet.
+        Directory.Delete(_server.Folder);
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.AsSignIn("t1");
+
+        Assert.False(await IsRegistered());
+        Assert.Equal(200, _server.Admin().Status);
+        Assert.False(Directory.Exists(_server.Folder));
+
+        Assert.Equal(200, (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Status);
+        Assert.Equal("ann-phone", Assert.Single(_server.Store.Load()).DeviceId);
+        Assert.True(await IsRegistered());
+    }
+
+    [Fact]
+    public void DataFolderWhoseOwnFolderIsGoneIsNeitherReadAsEmptyNorMade()
+    {
+        var store = new SubscriptionStore(() => Path.Combine(_server.Folder, "gone", "data"));
+
+        Assert.Throws<DirectoryNotFoundException>(() => store.Load());
+        Assert.Throws<DirectoryNotFoundException>(() => store.Save(Array.Empty<Subscription>()));
+        Assert.Throws<DirectoryNotFoundException>(() => SubscriptionStore.DeleteIn(Path.Combine(_server.Folder, "gone", "data")));
+
+        Assert.Empty(_server.FolderContents());
+    }
+
+    [Fact]
+    public void FileThatIsNotThereIsNoSubscriptions()
+    {
+        // The folder with no file, as on a server where nobody has registered, and no folder at all.
+        Assert.Empty(_server.Store.Load());
+        Assert.Empty(new SubscriptionStore(() => Path.Combine(_server.Folder, "not-yet")).Load());
+        Assert.Empty(_server.FolderContents());
     }
 
     [Fact]
@@ -323,6 +726,32 @@ public sealed class SubscriptionTests : IDisposable
 
         Assert.False(File.Exists(_server.Store.FilePath));
         Assert.False(Directory.Exists(_server.Folder));
+    }
+
+    [Fact]
+    public void UninstallTriesEveryFileAndThenSaysWhichCouldNotBeDeleted()
+    {
+        // Folders where two of the files should be: deleting either as a file fails.
+        Directory.CreateDirectory(Path.Combine(_server.Store.FilePath, "inside"));
+        Directory.CreateDirectory(Path.Combine(_server.Store.FilePath + ".new", "inside"));
+        File.WriteAllText(_server.UnreadPath, Files.BadRow);
+
+        var e = Assert.Throws<AggregateException>(() => SubscriptionStore.DeleteIn(_server.Folder));
+
+        Assert.Equal(2, e.InnerExceptions.Count);
+        Assert.False(File.Exists(_server.UnreadPath));
+    }
+
+    [Fact]
+    public void UninstallThatCannotDeleteOneFileFailsAsThatDeleteDid()
+    {
+        Directory.CreateDirectory(Path.Combine(_server.UnreadPath, "inside"));
+        _server.Store.Save(Array.Empty<Subscription>());
+
+        var e = Record.Exception(() => SubscriptionStore.DeleteIn(_server.Folder));
+
+        Assert.True(e is IOException or UnauthorizedAccessException, "expected an I/O error, got " + e);
+        Assert.False(File.Exists(_server.Store.FilePath));
     }
 
     [Fact]

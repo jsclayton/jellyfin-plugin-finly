@@ -7,7 +7,9 @@
 #   - the dashboard serves the plugin's page and the script it names;
 #   - signed in, the routes' controllers resolve: after the startup wizard makes an administrator and the script
 #     adds a user who isn't one, GET /Finly/Info is 200 for each, and GET /Finly/Admin is 200 for the administrator
-#     and 403 for the other user.
+#     and 403 for the other user;
+#   - a first run works: before anyone registers, info says "registered": false and the plugin's data folder isn't
+#     made; the first PUT /Finly/v1/Subscription is 200 and makes that folder and its file; DELETE is 204.
 # Removes the container and its folders afterwards.
 #
 #   scripts/load-check.sh <image, such as jellyfin/jellyfin:10.11.9@sha256:...>
@@ -138,5 +140,41 @@ route GET /Finly/Info finly-admin "$admin" 200
 route GET /Finly/Info finly-user "$user" 200
 route GET /Finly/Admin finly-admin "$admin" 200
 route GET /Finly/Admin finly-user "$user" 403
+
+# A first run. Jellyfin has made its plugins folder, and the plugin's data folder is made by the first save: until
+# then a read finds no subscriptions and makes nothing.
+data=/config/plugins/Jellyfin.Plugin.Finly
+# registered <Authorization header>: prints what info says of that sign-in's subscription, true or false.
+registered() {
+    local answer
+    answer=$(api GET /Finly/Info "$1")
+    expect 200 "$answer" "GET /Finly/Info"
+    body_of "$answer" | jq -r .subscription.registered
+}
+state=$(registered "$user")
+[[ $state == false ]] || fail "on a first run, info said registered: '$state', not false"
+docker exec "$container" test ! -e "$data" || fail "a read made the plugin's data folder"
+echo "ok: on a first run, info says finly-user isn't registered, and the plugin's data folder isn't made yet"
+
+# The first register. The handle and the public key are made up, and nobody's: 105 bytes of 7 and 32 bytes of 9.
+handle=$(printf 'BwcH%.0s' $(seq 1 35))
+key="$(printf 'CQkJ%.0s' $(seq 1 10))CQk"
+body=$(jq -cn --arg handle "$handle" --arg key "$key" '{handle: $handle, publicKey: $key, blobVersions: [1]}')
+answer=$(api PUT /Finly/v1/Subscription "$user" "$body")
+expect 200 "$answer" "PUT /Finly/v1/Subscription as finly-user"
+docker exec "$container" test -f "$data/subscriptions.json" || fail "the first register made no subscriptions file"
+state=$(registered "$user")
+[[ $state == true ]] || fail "after the first register, info said registered: '$state', not true"
+echo "ok: PUT /Finly/v1/Subscription as finly-user answered 200, and made the plugin's data folder and its file"
+
+# Remove it again, so the server holds nothing to send to.
+expect 204 "$(api DELETE /Finly/v1/Subscription "$user")" "DELETE /Finly/v1/Subscription as finly-user"
+state=$(registered "$user")
+[[ $state == false ]] || fail "after the remove, info said registered: '$state', not false"
+echo "ok: DELETE /Finly/v1/Subscription as finly-user answered 204"
+
+if docker logs "$container" 2>&1 | grep -E '\[ERR\].*(Finly|Jellyfin\.Plugin\.Finly)' >&2; then
+    fail "logged an error that names the plugin"
+fi
 
 echo "ok: $image loaded $name $version and started"

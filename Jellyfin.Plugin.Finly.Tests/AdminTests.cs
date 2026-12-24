@@ -67,7 +67,7 @@ public sealed class AdminTests : IDisposable
 
         Assert.Equal(200, state.Status);
         Assert.Equal(
-            """{"enabled":true,"sending":true,"relay":"https://getfinly.app/apns","subscriptions":0}""",
+            """{"enabled":true,"sending":true,"relay":"https://getfinly.app/apns","subscriptions":0,"laterVersion":false,"unreadKept":false}""",
             state.Json.GetRawText());
     }
 
@@ -101,7 +101,7 @@ public sealed class AdminTests : IDisposable
 
         Assert.Equal(200, off.Status);
         Assert.Equal(
-            """{"enabled":false,"sending":false,"relay":"https://getfinly.app/apns","subscriptions":1}""",
+            """{"enabled":false,"sending":false,"relay":"https://getfinly.app/apns","subscriptions":1,"laterVersion":false,"unreadKept":false}""",
             off.Json.GetRawText());
         Assert.False(Assert.IsType<PluginConfiguration>(_server.Xml.Saved).Enabled);
 
@@ -134,7 +134,7 @@ public sealed class AdminTests : IDisposable
 
         Assert.Equal(200, saved.Status);
         Assert.Equal(
-            """{"enabled":false,"sending":false,"relay":"https://getfinly.app/apns","subscriptions":0}""",
+            """{"enabled":false,"sending":false,"relay":"https://getfinly.app/apns","subscriptions":0,"laterVersion":false,"unreadKept":false}""",
             saved.Json.GetRawText());
         Assert.False(Assert.IsType<PluginConfiguration>(_server.Xml.Saved).Enabled);
         _server.AsSignIn("ann-phone-token");
@@ -157,6 +157,75 @@ public sealed class AdminTests : IDisposable
         Assert.Equal(400, refused.Status);
         Assert.Equal("bad_request", refused.Error);
         Assert.Null(_server.Xml.Saved);
+    }
+
+    [Fact]
+    public async Task TheStateSaysWhenALaterVersionWroteTheFile()
+    {
+        _server.RestartWithFile(Files.Later);
+
+        for (var start = 0; start < 2; start++)
+        {
+            Assert.Equal(
+                """{"enabled":true,"sending":false,"relay":"https://getfinly.app/apns","subscriptions":0,"laterVersion":true,"unreadKept":false}""",
+                _server.Admin().Json.GetRawText());
+            _server.Restart();
+        }
+
+        // The switch still saves, and shows as saved.
+        Assert.Equal(
+            """{"enabled":false,"sending":false,"relay":"https://getfinly.app/apns","subscriptions":0,"laterVersion":true,"unreadKept":false}""",
+            (await _server.Admin(false)).Json.GetRawText());
+        Assert.True((await _server.Admin(true)).Json.GetProperty("enabled").GetBoolean());
+
+        // Uninstalled, there is no such file any more.
+        _server.Plugin.OnUninstalling();
+        var state = _server.Admin().Json;
+        Assert.False(state.GetProperty("sending").GetBoolean());
+        Assert.False(state.GetProperty("laterVersion").GetBoolean());
+    }
+
+    [Fact]
+    public async Task TheStateSaysWhileAnUnreadableFileIsKept()
+    {
+        _server.RestartWithFile(Files.BadRow);
+
+        // The first look at the page moves the file aside, and says so in the same answer.
+        Assert.Equal(
+            """{"enabled":true,"sending":true,"relay":"https://getfinly.app/apns","subscriptions":0,"laterVersion":false,"unreadKept":true}""",
+            _server.Admin().Json.GetRawText());
+
+        _server.AsSignIn("ann-phone-token");
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+        _server.Restart();
+        var state = _server.Admin().Json;
+        Assert.True(state.GetProperty("unreadKept").GetBoolean());
+        Assert.Equal(1, state.GetProperty("subscriptions").GetInt32());
+
+        // The admin deletes it.
+        File.Delete(_server.UnreadPath);
+        Assert.False(_server.Admin().Json.GetProperty("unreadKept").GetBoolean());
+        _server.Restart();
+        Assert.False(_server.Admin().Json.GetProperty("unreadKept").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData("Sending is off. A later version of this plugin wrote the subscriptions file. Update the plugin to send again.")]
+    [InlineData("Finly couldn't read its subscriptions file, so it started a new one. The old one is kept beside it, as subscriptions.json.unread. Finly apps register again by themselves.")]
+    [InlineData("Sending is on.")]
+    [InlineData("Sending is off.")]
+    public void ThePagesScriptHasTheWords(string words)
+    {
+        using var stream = typeof(Plugin).Assembly.GetManifestResourceStream(typeof(Plugin).Namespace + ".Web.finly.js")!;
+        using var reader = new StreamReader(stream);
+        var script = reader.ReadToEnd();
+
+        Assert.Contains("'" + words.Replace("'", "\\'", StringComparison.Ordinal) + "'", script, StringComparison.Ordinal);
+
+        // Shown as text, never as markup.
+        Assert.DoesNotContain("innerHTML", script, StringComparison.Ordinal);
+        Assert.Contains("state.laterVersion", script, StringComparison.Ordinal);
+        Assert.Contains("state.unreadKept", script, StringComparison.Ordinal);
     }
 
     [Fact]

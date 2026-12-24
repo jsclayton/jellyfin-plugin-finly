@@ -5,6 +5,7 @@
 ## 1.1.2
 
 - A push that the relay asks the plugin to send again later no longer holds up the pushes for everyone else on the server.
+- If the plugin can't read its subscriptions file, it now keeps the file beside a new one and says so on its page. A file written by a later version is left untouched.
 
 ## 1.1.1
 

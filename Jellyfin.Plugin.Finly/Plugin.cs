@@ -74,7 +74,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     };
 
     /// <summary>
-    /// Retires the plugin and deletes the subscriptions file: removing the plugin removes its data
+    /// Retires the plugin and deletes the subscriptions file, and what is kept beside it: removing the plugin removes its data
     /// (PROTOCOL.md § 12.1). Never throws, so a file it can't delete doesn't stop the uninstall.
     /// </summary>
     /// <remarks>
@@ -90,7 +90,11 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
         }
         catch (Exception e)
         {
-            _logger.LogError(e, "Finly couldn't delete its subscriptions file while being uninstalled");
+            // Every file was tried. One line for each that is still there.
+            foreach (var failure in e is AggregateException many ? many.InnerExceptions : (IReadOnlyList<Exception>)[e])
+            {
+                _logger.LogError(failure, "Finly couldn't delete its subscriptions file while being uninstalled");
+            }
         }
 
         base.OnUninstalling();

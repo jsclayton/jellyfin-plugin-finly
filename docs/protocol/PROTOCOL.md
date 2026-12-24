@@ -151,7 +151,7 @@ GET /Finly/Info
 
 - **This route is never versioned**, so any app can ask any plugin. Later versions only add fields.
 - `protocols`: the route versions this plugin serves (`/Finly/v<N>/…`).
-- `enabled`: `false` when the server's admin has turned sending off. The app then doesn't register.
+- `enabled`: `false` when the server's admin has turned sending off, or when a later version of the plugin wrote its data file (§ 12.1). The app then doesn't register.
 - `relay`: the relay base the plugin posts to, in **normal form**: `https`, the scheme and host in lowercase, no default port, no trailing slash, no query or fragment. **The plugin's relay is fixed at Finly's relay**, `https://getfinly.app/apns`, and `relay` reports it: no setting changes it, and the admin page shows it as information only. A handle opens only at the relay that sealed it, so a fixed relay is the only one that could send anything. **The app still registers only when this equals, in the same normal form, the relay it mints from**, so a later plugin or app that names another relay never registers a handle it can't use.
 - A server without the plugin answers `404`. The app then polls, as before.
 
@@ -176,7 +176,7 @@ PUT /Finly/v1/Subscription
 | 401 | | The sign-in has ended | The app's own flow for an ended sign-in |
 | 403 | `not_a_sign_in` | An API key, not a person's sign-in | Never registers that sign-in |
 | 409 | `no_common_blob_version` | No blob version in common. The answer adds `"blobVersions": [the plugin's]` | Doesn't register; asks again after an app or plugin update |
-| 503 | `disabled` | The admin has turned sending off | Tries again at the next daily `info` |
+| 503 | `disabled` | The admin has turned sending off, or a later version of the plugin wrote its data file (§ 12.1) | Tries again at the next daily `info` |
 | 503 | `full` | The server holds 10,000 subscriptions | Tries again at the next daily `info` |
 | other, or no answer | | | Tries again at the next daily `info` |
 
@@ -188,7 +188,7 @@ DELETE /Finly/v1/Subscription
 204
 ```
 
-Removes this sign-in's subscription. It answers `204` when there was none, too. If it fails, the device-row check (§ 12.2) ends the subscription once the sign-in ends.
+Removes this sign-in's subscription. It answers `204` when there was none, too, and also while the admin has turned sending off. When a later version of the plugin wrote its data file (§ 12.1), it answers `503 disabled`: that file may still hold this sign-in's subscription, so the app keeps the removal and asks again. If it fails, the device-row check (§ 12.2) ends the subscription once the sign-in ends.
 
 ## 12. The plugin: subscriptions and sending
 
@@ -209,7 +209,12 @@ In the plugin's own data file, written atomically, never logged:
 
 Never a private key, and never an APNs token: the plugin can't read one. Everything else (pending items, send times, re-sends) lives in memory and goes with a restart, which at worst costs one push too many or one too few.
 
-Removing the plugin removes its data file.
+**A data file the plugin can't read is never written over.** There are two cases, and the file's version is judged before its rows:
+
+- **A later version of the plugin wrote it** (the server went back to an earlier one). The plugin leaves the file as it is, holds no subscriptions and sends nothing, until it is updated and the server restarts. `info` then answers `enabled: false` and `registered: false`.
+- **Anything else it can't read.** The plugin renames the file to `subscriptions.json.unread`, beside its own, and starts with none (§ 12.2, 6). One such file is kept, the newest. If the rename fails, the plugin writes nothing, and tries again at the next call.
+
+Removing the plugin removes its data file, whichever version wrote it, and the file kept beside it.
 
 ### 12.2 When a subscription goes
 
@@ -218,6 +223,7 @@ Removing the plugin removes its data file.
 3. The relay answers `gone`.
 4. **60 days without renewal**, checked before every send and once a day.
 5. The user is deleted.
+6. **The plugin can't read its data file,** and a later version didn't write it (§ 12.1). Every subscription in it ends here, and each app registers again at its next daily `info`.
 
 A per-user cap keeps a person's subscriptions finite: when a user registers a 26th sign-in, the one renewed longest ago goes. One user with more than 25 sign-ins that have notifications on churns: each evicted sign-in finds `registered: false` at its next daily `info` check, mints and registers, and evicts another. That costs those phones a mint and a register a day, and some hints. It is rare and bounded.
 

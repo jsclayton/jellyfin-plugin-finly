@@ -7,6 +7,8 @@ namespace Jellyfin.Plugin.Finly.Subscriptions;
 /// <summary>
 /// Every subscription on this server, and the rules that create, renew and end them (PROTOCOL.md § 11.2,
 /// § 11.3 and § 12.2). Thread-safe: every call holds one lock, and every change is saved before it returns.
+/// A change that can't be saved fails its call and is forgotten: the next call reads the file again.
+/// When a later version of the plugin wrote the file, it holds none and changes nothing until the server restarts.
 /// </summary>
 public sealed class SubscriptionService
 {
@@ -28,6 +30,7 @@ public sealed class SubscriptionService
     private readonly ILogger<SubscriptionService> _logger;
     private readonly Lock _lock = new();
     private List<Subscription>? _subscriptions;
+    private bool _isLaterVersion;
     private DateTimeOffset? _lastPrune;
 
     /// <summary>Initializes a new instance of the <see cref="SubscriptionService"/> class.</summary>
@@ -55,6 +58,38 @@ public sealed class SubscriptionService
         }
     }
 
+    /// <summary>
+    /// Gets a value indicating whether a later version of the plugin wrote the subscriptions file. The file is then
+    /// never touched, and nothing is sent, until the server restarts. Reads the file if nothing has yet.
+    /// </summary>
+    public bool IsLaterVersion
+    {
+        get
+        {
+            lock (_lock)
+            {
+                _ = Subscriptions;
+                return _isLaterVersion;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets a value indicating whether a subscriptions file the plugin couldn't read is kept beside its own now.
+    /// Reads the file first if nothing has yet, so one that can't be read is already moved aside.
+    /// </summary>
+    public bool HasUnreadFile
+    {
+        get
+        {
+            lock (_lock)
+            {
+                _ = Subscriptions;
+                return _store.HasUnreadFile;
+            }
+        }
+    }
+
     private List<Subscription> Subscriptions
     {
         get
@@ -62,6 +97,7 @@ public sealed class SubscriptionService
             if (_store.IsRetired)
             {
                 // The plugin was uninstalled: forget every subscription. The store writes nothing from now on.
+                _isLaterVersion = false;
                 _subscriptions?.Clear();
                 return _subscriptions ??= new List<Subscription>();
             }
@@ -72,12 +108,20 @@ public sealed class SubscriptionService
                 {
                     _subscriptions = _store.Load().ToList();
                 }
-                catch (InvalidDataException e)
+                catch (UnreadableFileException e) when (e.Kind == UnreadableKind.LaterVersion)
                 {
-                    // A file this plugin can't read (bad JSON, a later version) starts empty: each app registers
-                    // again at its next daily info check, and the next change replaces the file. An I/O error
-                    // isn't caught: the list stays unread, and the next call tries again.
-                    _logger.LogWarning("Finly couldn't read its subscriptions file, so it starts with none: {Reason}", e.Message);
+                    // Not damaged, only newer: the version that wrote it can still read it, so leave it as it is.
+                    _logger.LogWarning("A later version of the Finly plugin wrote the subscriptions file, so it is left as it is, and sending is off until the plugin is updated");
+                    _isLaterVersion = true;
+                    _subscriptions = new List<Subscription>();
+                }
+                catch (UnreadableFileException e)
+                {
+                    // Move the file out of the way before anything can be written, and start with none: each app
+                    // registers again at its next daily info check. An I/O error, here or on reading, isn't caught:
+                    // the list stays unread, nothing is written, and the next call tries again.
+                    _store.MoveAside();
+                    _logger.LogWarning("Finly couldn't read its subscriptions file, so it keeps it as {Name} and starts with none: {Kind}", SubscriptionStore.UnreadFileName, e.Kind);
                     _subscriptions = new List<Subscription>();
                 }
             }
@@ -109,8 +153,8 @@ public sealed class SubscriptionService
     /// <param name="publicKey">The public key, already checked.</param>
     /// <param name="blobVersion">The blob version chosen.</param>
     /// <returns>
-    /// The subscription as stored, or <c>null</c> when the server holds <see cref="PerServer"/> already or the
-    /// plugin has been uninstalled.
+    /// The subscription as stored, or <c>null</c> when the server holds <see cref="PerServer"/> already, the
+    /// plugin has been uninstalled, or a later version of it wrote the file.
     /// </returns>
     public Subscription? Register(SignIn signIn, string handle, byte[] publicKey, int blobVersion)
     {
@@ -123,6 +167,11 @@ public sealed class SubscriptionService
 
             var now = _time.GetUtcNow();
             var subscriptions = Subscriptions;
+            if (_isLaterVersion)
+            {
+                return null;
+            }
+
             subscriptions.RemoveAll(s => s.HasExpired(now));
 
             // One subscription per user and DeviceId. The same device row renews it; a newer row (a new
@@ -134,7 +183,7 @@ public sealed class SubscriptionService
                 var created = old.DeviceRowId == signIn.DeviceRowId ? old.Created : now;
                 var updated = new Subscription(signIn.UserId, signIn.DeviceId, signIn.DeviceRowId, handle, publicKey, blobVersion, created, now);
                 subscriptions[index] = updated;
-                _store.Save(subscriptions);
+                Save(subscriptions);
                 return updated;
             }
 
@@ -162,21 +211,27 @@ public sealed class SubscriptionService
 
             var added = new Subscription(signIn.UserId, signIn.DeviceId, signIn.DeviceRowId, handle, publicKey, blobVersion, now, now);
             subscriptions.Add(added);
-            _store.Save(subscriptions);
+            Save(subscriptions);
             return added;
         }
     }
 
     /// <summary>Removes this sign-in's subscription, if it has one (PROTOCOL.md § 11.3).</summary>
     /// <param name="signIn">The sign-in.</param>
-    public void Remove(SignIn signIn)
+    /// <returns>
+    /// <c>true</c> when it has none now. <c>false</c> when a later version of the plugin wrote the file, which may
+    /// still hold one.
+    /// </returns>
+    public bool Remove(SignIn signIn)
     {
         lock (_lock)
         {
             if (Subscriptions.RemoveAll(s => s.BelongsTo(signIn)) > 0)
             {
-                _store.Save(Subscriptions);
+                Save(Subscriptions);
             }
+
+            return !_isLaterVersion;
         }
     }
 
@@ -191,7 +246,7 @@ public sealed class SubscriptionService
         {
             if (Subscriptions.RemoveAll(s => ReferenceEquals(s, subscription)) > 0)
             {
-                _store.Save(Subscriptions);
+                Save(Subscriptions);
             }
         }
     }
@@ -210,6 +265,23 @@ public sealed class SubscriptionService
         }
     }
 
+    /// <summary>
+    /// Saves the list. If the save fails, the list in memory, which holds a change the file doesn't, is dropped, so
+    /// the plugin never answers from a list its file doesn't hold. The next call reads the file again.
+    /// </summary>
+    private void Save(List<Subscription> subscriptions)
+    {
+        try
+        {
+            _store.Save(subscriptions);
+        }
+        catch
+        {
+            _subscriptions = null;
+            throw;
+        }
+    }
+
     private void PruneLocked(DateTimeOffset now)
     {
         var subscriptions = Subscriptions;
@@ -217,7 +289,7 @@ public sealed class SubscriptionService
         var removed = subscriptions.RemoveAll(s => s.HasExpired(now) || !SignInExists(s));
         if (removed > 0)
         {
-            _store.Save(subscriptions);
+            Save(subscriptions);
             _logger.LogInformation("Finly ended {Count} subscriptions whose sign-in is gone or that weren't renewed", removed);
         }
     }

@@ -125,7 +125,7 @@ public class FinlyController : ControllerBase
         var subscription = _subscriptions.Register(signIn, handleText, publicKey, common);
         if (subscription is null)
         {
-            // The server is full, or the plugin was uninstalled since the check above.
+            // The server is full, or sending went off for good since the check above (an uninstall).
             return Error(StatusCodes.Status503ServiceUnavailable, _settings.Enabled ? "full" : "disabled");
         }
 
@@ -143,7 +143,13 @@ public class FinlyController : ControllerBase
             return refusal!;
         }
 
-        _subscriptions.Remove(signIn);
+        if (!_subscriptions.Remove(signIn))
+        {
+            // A later version's file may still hold this sign-in's subscription: never say it is gone. The app
+            // keeps the removal and asks again.
+            return Error(StatusCodes.Status503ServiceUnavailable, "disabled");
+        }
+
         return StatusCode(StatusCodes.Status204NoContent);
     }
 

@@ -10,8 +10,8 @@ namespace Jellyfin.Plugin.Finly.Api;
 
 /// <summary>
 /// The routes behind the plugin's page in Jellyfin's dashboard. Only an admin may call them. They show how many
-/// subscriptions the plugin holds, a count and nothing more, and the relay, which is fixed; and they change the switch
-/// that stops all sending.
+/// subscriptions the plugin holds, a count and nothing more, the relay, which is fixed, and whether the subscriptions
+/// file couldn't be read; and they change the switch that stops all sending.
 /// </summary>
 [Route("Finly/Admin")]
 [Authorize(Policy = Policies.RequiresElevation)]
@@ -29,7 +29,10 @@ public class FinlyAdminController : ControllerBase
         _settings = settings;
     }
 
-    /// <summary>The page's state: the switch, whether the plugin sends, the relay, and the count of subscriptions.</summary>
+    /// <summary>
+    /// The page's state: the switch, whether the plugin sends, the relay, the count of subscriptions, whether a later
+    /// version of the plugin wrote the subscriptions file, and whether a file that couldn't be read is kept beside it.
+    /// </summary>
     /// <returns>The answer.</returns>
     [HttpGet]
     public IActionResult GetState() => State();
@@ -80,5 +83,7 @@ public class FinlyAdminController : ControllerBase
         w.WriteBoolean("sending", _settings.Enabled);
         w.WriteString("relay", _settings.Relay);
         w.WriteNumber("subscriptions", _subscriptions.Count);
+        w.WriteBoolean("laterVersion", _subscriptions.IsLaterVersion);
+        w.WriteBoolean("unreadKept", _subscriptions.HasUnreadFile);
     });
 }

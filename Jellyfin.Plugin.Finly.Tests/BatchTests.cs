@@ -61,7 +61,7 @@ public sealed class BatchTests : IDisposable
 
         // Nothing is pending, so nothing more is sent.
         Assert.Null(_server.Listener.Burst.EndsAt);
-        Assert.Null(_server.Time.Timer!.DueAt);
+        Assert.Null(_server.Timer.DueAt);
         await _server.Quiet();
         Assert.Single(_server.Sender.Batches);
     }
@@ -179,7 +179,7 @@ public sealed class BatchTests : IDisposable
         await _server.Quiet();
         Assert.Single(_server.Sender.Batches);
         Assert.Equal(firstPush + Pacing.Gap, _server.Batcher.NextSlot);
-        Assert.Equal(firstPush + Pacing.Gap, _server.Time.Timer!.DueAt);
+        Assert.Equal(firstPush + Pacing.Gap, _server.Timer.DueAt);
 
         // Burst 3 ends before the slot, and joins the held titles.
         _server.Advance(TimeSpan.FromMinutes(5));
@@ -312,13 +312,13 @@ public sealed class BatchTests : IDisposable
         var movie = _server.Movie(_server.Movies, "PG");
         var start = _server.Time.Now;
         _server.Add(movie);
-        Assert.Equal(start + Burst.QuietWait, _server.Time.Timer!.DueAt);
+        Assert.Equal(start + Burst.QuietWait, _server.Timer.DueAt);
 
         // Metadata lands at 1:30: the wait restarts. An update to an item outside the burst doesn't count.
         _server.Advance(TimeSpan.FromSeconds(90));
         _server.Library.Update(movie);
         _server.Library.Update(_server.Library.Put(_server.Movie(_server.Movies, "PG", "Old")));
-        Assert.Equal(start + TimeSpan.FromSeconds(90) + Burst.QuietWait, _server.Time.Timer.DueAt);
+        Assert.Equal(start + TimeSpan.FromSeconds(90) + Burst.QuietWait, _server.Timer.DueAt);
 
         _server.Advance(TimeSpan.FromSeconds(60));
         await _server.Tick();
@@ -479,6 +479,260 @@ public sealed class BatchTests : IDisposable
     }
 
     [Fact]
+    public async Task BurstThatEndsDuringARunIsSentWhenTheRunEnds()
+    {
+        var ann = _server.Person("ann");
+        _server.Subscribe(ann, "ann-phone");
+        var first = _server.Movie(_server.Movies, "PG", "First");
+        _server.Add(first);
+        _server.Advance(Burst.QuietWait);
+
+        // The first burst's run is in flight: the sender hasn't answered yet.
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _server.Sender.Until = answer.Task;
+        var run = _server.Tick();
+        Assert.False(run.IsCompleted);
+
+        // A second sign-in registers, and a second movie is added and goes quiet, all during that run. The timer
+        // fires for it, and that tick returns at once: one run at a time.
+        var annPad = _server.Subscribe(ann, "ann-pad");
+        var second = _server.Movie(_server.Movies, "PG", "Second");
+        _server.Add(second);
+        _server.Advance(Burst.QuietWait);
+        await _server.Tick();
+        Assert.Single(_server.Sender.Batches);
+        Assert.Equal(1, _server.Listener.Burst.Count);
+
+        // When the run ends, the timer is set for the burst that ended meanwhile: at once.
+        _server.Sender.Until = null;
+        answer.SetResult();
+        await run;
+        Assert.Equal(_server.Time.Now, _server.Timer.DueAt);
+
+        // The second movie wasn't lost. The phone just had a push, so it is held; the pad gets it now.
+        await _server.Tick();
+        var delivery = Assert.Single(_server.Sender.Batches[1]);
+        Assert.Equal(annPad.Handle, delivery.Subscription.Handle);
+        Assert.Equal(new[] { second.Id }, delivery.Message.Titles.Select(t => t.Id));
+        Assert.Equal(0, _server.Listener.Burst.Count);
+        Assert.Equal(_server.Time.Now + Pacing.Gap, _server.Batcher.NextSlot);
+    }
+
+    [Fact]
+    public async Task AgainKeepsTheTitlesForItsRetryAfterAndCountsNoPush()
+    {
+        _server.Subscribe(_server.Person("ann"), "ann-phone");
+        _server.Sender.Answer = _ => DeliveryOutcome.Again;
+        _server.Sender.RetryAfter = TimeSpan.FromMinutes(10);
+        var first = _server.Movie(_server.Movies, "PG");
+        _server.Add(first);
+        await _server.Quiet();
+        var tried = _server.Time.Now;
+        Assert.Equal(tried + TimeSpan.FromMinutes(10), _server.Batcher.NextSlot);
+        Assert.Equal(tried + TimeSpan.FromMinutes(10), _server.Timer.DueAt);
+
+        // A second early does nothing; at its time it is sent, and no push was counted for the try.
+        _server.Sender.Answer = _ => DeliveryOutcome.Accepted;
+        _server.Time.Now = tried + TimeSpan.FromMinutes(10) - TimeSpan.FromSeconds(1);
+        await _server.Tick();
+        Assert.Single(_server.Sender.Batches);
+        _server.Time.Now = tried + TimeSpan.FromMinutes(10);
+        await _server.Tick();
+        Assert.Equal(new[] { first.Id }, Assert.Single(_server.Sender.Batches[1]).Message.Titles.Select(t => t.Id));
+        Assert.Null(_server.Batcher.NextSlot);
+    }
+
+    [Theory]
+    [InlineData(1200, 1200)]
+    [InlineData(1201, 1200)]
+    [InlineData(86_400, 1200)]
+    [InlineData(1199, 1199)]
+    public async Task RetryAfterPastTheLongestGoesStraightToTheNextSlot(int retryAfter, int held)
+    {
+        _server.Subscribe(_server.Person("ann"), "ann-phone");
+        _server.Sender.Answer = _ => DeliveryOutcome.Again;
+        _server.Sender.RetryAfter = TimeSpan.FromSeconds(retryAfter);
+        _server.Add(_server.Movie(_server.Movies, "PG"));
+        await _server.Quiet();
+
+        Assert.Equal(_server.Time.Now + TimeSpan.FromSeconds(held), _server.Batcher.NextSlot);
+    }
+
+    [Fact]
+    public async Task ClockThatGoesBackHoldsTitlesToSendAgainAtMostTheirWait()
+    {
+        _server.Subscribe(_server.Person("ann"), "ann-phone");
+        _server.Sender.Answer = _ => DeliveryOutcome.Again;
+        _server.Add(_server.Movie(_server.Movies, "PG"));
+        await _server.Quiet();
+        Assert.Equal(_server.Time.Now + TimeSpan.FromSeconds(60), _server.Batcher.NextSlot);
+
+        // The clock goes back a day, and the timer fires when its 60 seconds are over: far too early by the clock.
+        _server.Time.GoBack(TimeSpan.FromDays(1));
+        _server.Advance(TimeSpan.FromSeconds(60));
+        var now = _server.Time.Now;
+        await _server.Tick();
+
+        // Nothing is sent, and the wait is 60 seconds from now, not a day and 60 seconds.
+        Assert.Single(_server.Sender.Batches);
+        Assert.Equal(now + TimeSpan.FromSeconds(60), _server.Batcher.NextSlot);
+        Assert.Equal(now + TimeSpan.FromSeconds(60), _server.Timer.DueAt);
+
+        _server.Advance(TimeSpan.FromSeconds(60));
+        await _server.Tick();
+        Assert.Equal(2, _server.Sender.Batches.Count);
+    }
+
+    [Fact]
+    public async Task SenderThatFailsPartWayKeepsWhatItAnswered()
+    {
+        var ann = _server.Person("ann");
+        var annPhone = _server.Subscribe(ann, "ann-phone");
+        var annPad = _server.Subscribe(ann, "ann-pad");
+        _server.Sender.PerRequest = 1;
+        _server.Sender.Answer = d => d.Subscription.Handle == annPhone.Handle ? DeliveryOutcome.Gone : DeliveryOutcome.Accepted;
+        _server.Sender.FailureAfterTheFirstRequest = new InvalidOperationException("the sender broke");
+
+        _server.Add(_server.Movie(_server.Movies, "PG"));
+        await _server.Quiet();
+
+        // The first request's gone is applied. The pad was never answered, so its titles wait for its next slot.
+        Assert.Equal(1, _server.Subscriptions.Count);
+        Assert.Equal(_server.Time.Now + Pacing.Gap, _server.Batcher.NextSlot);
+        Assert.Contains(_server.BatcherLogger.Entries, e => e.Level == LogLevel.Warning && e.Message.Contains(nameof(InvalidOperationException), StringComparison.Ordinal));
+        Assert.Contains(_server.BatcherLogger.Entries, e => e.Message.Contains("batch of 2 on: 0 accepted, 0 refused, 1 gone, 1 not sent", StringComparison.Ordinal));
+
+        _server.Sender.FailureAfterTheFirstRequest = null;
+        _server.Advance(Pacing.Gap);
+        await _server.Tick();
+        Assert.Equal(annPad.Handle, Assert.Single(_server.Sender.Batches[1]).Subscription.Handle);
+        Assert.Null(_server.Batcher.NextSlot);
+    }
+
+    [Fact]
+    public async Task AnswersThatArentTheBatchsCountForNothing()
+    {
+        var ann = _server.Person("ann");
+        var annPhone = _server.Subscribe(ann, "ann-phone");
+        _server.Subscribe(ann, "ann-pad");
+        var stranger = new Delivery(annPhone with { Handle = "a stranger" }, new PushMessage(new[] { new Title(TitleKind.Movie, Guid.NewGuid()) }, false, _server.Time.Now));
+
+        // An answer for a delivery the batch never held, two for one delivery, an outcome that doesn't exist, a
+        // request with no answers at all, and none for the pad.
+        _server.Sender.Raw = batch => new[]
+        {
+            new RequestAnswers(new[] { new DeliveryAnswer(stranger, DeliveryOutcome.Gone), default }, true),
+            new RequestAnswers(null!, true),
+            new RequestAnswers(new[] { new DeliveryAnswer(batch[0], (DeliveryOutcome)99), new DeliveryAnswer(batch[0], DeliveryOutcome.Gone) }, true),
+        };
+
+        _server.Add(_server.Movie(_server.Movies, "PG"));
+        await _server.Quiet();
+
+        // Nobody is deleted, and both keep their titles for their next slot.
+        Assert.Equal(2, _server.Subscriptions.Count);
+        Assert.Equal(_server.Time.Now + Pacing.Gap, _server.Batcher.NextSlot);
+        Assert.Contains(_server.BatcherLogger.Entries, e => e.Message.Contains("batch of 2 on: 0 accepted, 0 refused, 0 gone, 2 not sent", StringComparison.Ordinal));
+
+        _server.Sender.Raw = null;
+        _server.Advance(Pacing.Gap);
+        await _server.Tick();
+        Assert.Equal(2, _server.Sender.Batches[1].Count);
+    }
+
+    [Fact]
+    public async Task AgainBesideAnAnswerTheRelayDidntGiveIsNoStrike()
+    {
+        var annPhone = _server.Subscribe(_server.Person("ann"), "ann-phone");
+        _server.Subscribe(_server.Person("bea"), "bea-phone");
+
+        // The sender settles the request itself (a blob it couldn't seal, a request the relay refused whole): the
+        // refusal beside the again says nothing about the relay.
+        _server.Sender.FromRelay = false;
+        _server.Sender.Answer = d => d.Subscription.Handle == annPhone.Handle ? DeliveryOutcome.Again : DeliveryOutcome.Refused;
+        _server.Add(_server.Movie(_server.Movies, "PG"));
+        await _server.Quiet();
+
+        _server.Advance(TimeSpan.FromHours(24));
+        _server.Add(_server.Movie(_server.Movies, "PG"));
+        await _server.Quiet();
+
+        Assert.Equal(2, _server.Sender.Batches[1].Count);
+        Assert.DoesNotContain(_server.BatcherLogger.Entries, e => e.Message.StartsWith("Finly parked", StringComparison.Ordinal));
+        Assert.Equal(_server.Time.Now + TimeSpan.FromSeconds(60), _server.Batcher.NextSlot);
+
+        // The same two answers from the relay itself are strikes: the second, a day after the first, parks.
+        _server.Sender.FromRelay = true;
+        foreach (var hours in new[] { 1, 24 })
+        {
+            _server.Advance(TimeSpan.FromHours(hours));
+            _server.Add(_server.Movie(_server.Movies, "PG"));
+            await _server.Quiet();
+        }
+
+        Assert.Single(_server.BatcherLogger.Entries, e => e.Message.StartsWith("Finly parked", StringComparison.Ordinal));
+        Assert.Equal(_server.Time.Now + Parking.Gap, _server.Batcher.NextSlot);
+    }
+
+    [Fact]
+    public async Task AgainTheRelayDidntGiveIsNoStrikeWhateverItAnsweredOthers()
+    {
+        var annPhone = _server.Subscribe(_server.Person("ann"), "ann-phone");
+        _server.Subscribe(_server.Person("bea"), "bea-phone");
+
+        // Two requests each time. The relay accepts bea's, and gives no usable answer to ann's (a 503, a timeout):
+        // her again is the sender's own, and says nothing about her.
+        _server.Sender.Raw = batch => new[]
+        {
+            new RequestAnswers(batch.Where(d => d.Subscription.Handle != annPhone.Handle).Select(d => new DeliveryAnswer(d, DeliveryOutcome.Accepted)).ToArray(), true),
+            new RequestAnswers(batch.Where(d => d.Subscription.Handle == annPhone.Handle).Select(d => new DeliveryAnswer(d, DeliveryOutcome.Again, TimeSpan.FromSeconds(60))).ToArray(), false),
+        };
+
+        for (var day = 0; day <= 2; day++)
+        {
+            _server.Add(_server.Movie(_server.Movies, "PG"));
+            await _server.Quiet();
+            Assert.Equal(2, _server.Sender.Batches[^1].Count);
+            Assert.Equal(_server.Time.Now + TimeSpan.FromSeconds(60), _server.Batcher.NextSlot);
+            _server.Advance(TimeSpan.FromHours(24));
+        }
+
+        Assert.DoesNotContain(_server.BatcherLogger.Entries, e => e.Message.StartsWith("Finly parked", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task AnswerTheRelayDidntGiveClearsNoStrike()
+    {
+        var annPhone = _server.Subscribe(_server.Person("ann"), "ann-phone");
+        _server.Subscribe(_server.Person("bea"), "bea-phone");
+        DeliveryOutcome AgainForAnn(Delivery d) => d.Subscription.Handle == annPhone.Handle ? DeliveryOutcome.Again : DeliveryOutcome.Accepted;
+
+        // A strike.
+        _server.Sender.Answer = AgainForAnn;
+        _server.Add(_server.Movie(_server.Movies, "PG"));
+        await _server.Quiet();
+
+        // Half a day on, the sender itself drops ann's blob (the relay refused the request whole). That says
+        // nothing about whether her pushes get through.
+        _server.Advance(TimeSpan.FromHours(12));
+        _server.Sender.FromRelay = false;
+        _server.Sender.Answer = _ => DeliveryOutcome.Refused;
+        _server.Add(_server.Movie(_server.Movies, "PG"));
+        await _server.Quiet();
+        Assert.Null(_server.Batcher.NextSlot);
+
+        // A strike a day after the first parks her: nothing cleared the first.
+        _server.Time.Now += TimeSpan.FromHours(12) - Burst.QuietWait - Burst.QuietWait;
+        _server.Sender.FromRelay = true;
+        _server.Sender.Answer = AgainForAnn;
+        _server.Add(_server.Movie(_server.Movies, "PG"));
+        await _server.Quiet();
+
+        Assert.Single(_server.BatcherLogger.Entries, e => e.Message.StartsWith("Finly parked", StringComparison.Ordinal));
+        Assert.Equal(_server.Time.Now + Parking.Gap, _server.Batcher.NextSlot);
+    }
+
+    [Fact]
     public async Task SenderThatThrowsSendsNothingAndKeepsTheTitles()
     {
         _server.Subscribe(_server.Person("ann"), "ann-phone");
@@ -525,7 +779,7 @@ public sealed class BatchTests : IDisposable
         await _server.Tick();
         Assert.Single(_server.Sender.Batches);
         Assert.Equal(slot, _server.Batcher.NextSlot);
-        Assert.Equal(slot + NewContentListener.AfterFailure, _server.Time.Timer!.DueAt);
+        Assert.Equal(slot + NewContentListener.AfterFailure, _server.Timer.DueAt);
 
         _server.UserFailure = null;
         _server.Time.Now = slot + NewContentListener.AfterFailure;

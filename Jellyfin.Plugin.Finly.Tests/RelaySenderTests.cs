@@ -9,7 +9,8 @@ namespace Jellyfin.Plugin.Finly.Tests;
 
 /// <summary>
 /// Sealing a batch and sending it to the relay (PROTOCOL.md § 8 and § 12.6), with a fake relay and a clock the test
-/// drives. Times are read off that clock, never the machine's.
+/// drives. Times are read off that clock, never the machine's. What is sent again, and when, is the batcher's:
+/// <see cref="SendAgainTests"/>.
 /// </summary>
 public sealed class RelaySenderTests : IDisposable
 {
@@ -20,6 +21,7 @@ public sealed class RelaySenderTests : IDisposable
     private readonly PluginConfiguration _configuration = new();
     private readonly FakeRelay _relay;
     private readonly RelaySender _sender;
+    private List<RequestAnswers> _answers = new();
 
     public RelaySenderTests()
     {
@@ -72,94 +74,65 @@ public sealed class RelaySenderTests : IDisposable
     public async Task AnswersBecomeOutcomes()
     {
         var (batch, _) = Batch(5);
-        _relay.Answer = r => r.Pairs.Count == 5
-            ? FakeRelay.Answers(new[] { "accepted", "gone", "refused", "again", "something new" })
-            : FakeRelay.Answers(r.Pairs.Select(_ => "accepted"));
+        _relay.Answer = _ => FakeRelay.Answers(new[] { "accepted", "gone", "refused", "again", "something new" }, retryAfter: 7);
 
         var outcomes = await Send(batch);
 
+        // "again" and an answer the plugin doesn't know are both handed back to be sent again.
         Assert.Equal(
-            new[] { DeliveryOutcome.Accepted, DeliveryOutcome.Gone, DeliveryOutcome.Refused, DeliveryOutcome.Accepted, DeliveryOutcome.Accepted },
+            new[] { DeliveryOutcome.Accepted, DeliveryOutcome.Gone, DeliveryOutcome.Refused, DeliveryOutcome.Again, DeliveryOutcome.Again },
             outcomes);
-
-        // "again" and an answer the plugin doesn't know are both sent again, as they were.
-        Assert.Equal(2, _relay.Requests.Count);
-        Assert.Equal(_relay.Requests[0].Pairs.Skip(3), _relay.Requests[1].Pairs);
+        var request = Assert.Single(_answers);
+        Assert.True(request.FromRelay);
+        Assert.Equal(batch, request.Answers.Select(a => a.Delivery));
+        Assert.All(request.Answers.Skip(3), a => Assert.Equal(TimeSpan.FromSeconds(7), a.RetryAfter));
     }
 
     [Fact]
-    public async Task AgainIsSentAfterRetryAfterFirstInTheNextRequest()
+    public async Task AgainIsHandedBackAndNeverSentAgainByTheSender()
     {
         var (batch, _) = Batch(150);
-        _relay.Answer = r => r.Pairs.Count == 100 && _relay.Requests.Count == 1
-            ? FakeRelay.Answers(r.Pairs.Select((_, i) => i < 2 ? "again" : "accepted"), retryAfter: 0)
-            : FakeRelay.Answers(r.Pairs.Select(_ => "accepted"));
+        _relay.Answer = r => FakeRelay.Answers(r.Pairs.Select((_, i) => i < 2 ? "again" : "accepted"), retryAfter: 0);
 
         var outcomes = await Send(batch);
 
-        Assert.All(outcomes, o => Assert.Equal(DeliveryOutcome.Accepted, o));
-        Assert.Equal(2, _relay.Requests.Count);
-        var (first, second) = (_relay.Requests[0], _relay.Requests[1]);
-        Assert.Equal(100, first.Pairs.Count);
-        var expected = first.Pairs.Take(2).Select(p => p.Handle).Concat(batch.Skip(100).Select(d => d.Subscription.Handle));
-        Assert.Equal(expected, second.Pairs.Select(p => p.Handle));
-        Assert.Equal(first.Pairs.Take(2), second.Pairs.Take(2));
-
-        // retryAfter 0 still waits the gap of at least a second.
-        Assert.Equal(first.At + RelaySender.RequestGap, second.At);
-    }
-
-    [Fact]
-    public async Task PairsWaitingOutRetryAfterLetNewPairsGoFirst()
-    {
-        var (batch, _) = Batch(150);
-        _relay.Answer = r => _relay.Requests.Count == 1
-            ? FakeRelay.Answers(r.Pairs.Select((_, i) => i < 2 ? "again" : "accepted"), retryAfter: 60)
-            : FakeRelay.Answers(r.Pairs.Select(_ => "accepted"));
-
-        var outcomes = await Send(batch);
-
-        Assert.All(outcomes, o => Assert.Equal(DeliveryOutcome.Accepted, o));
-        Assert.Equal(3, _relay.Requests.Count);
-        Assert.Equal(batch.Skip(100).Select(d => d.Subscription.Handle), _relay.Requests[1].Pairs.Select(p => p.Handle));
+        // Two requests, each pair posted once: the sender waits for nothing but the second between them.
+        Assert.Equal(new[] { 100, 50 }, _relay.Requests.Select(r => r.Pairs.Count));
+        Assert.Equal(batch.Select(d => d.Subscription.Handle), _relay.Requests.SelectMany(r => r.Pairs).Select(p => p.Handle));
         Assert.Equal(_relay.Requests[0].At + RelaySender.RequestGap, _relay.Requests[1].At);
-        Assert.Equal(_relay.Requests[0].Pairs.Take(2), _relay.Requests[2].Pairs);
-        Assert.Equal(_relay.Requests[0].At + TimeSpan.FromSeconds(60), _relay.Requests[2].At);
+        Assert.Equal(4, outcomes.Count(o => o == DeliveryOutcome.Again));
+        Assert.Equal(146, outcomes.Count(o => o == DeliveryOutcome.Accepted));
     }
 
     [Fact]
-    public async Task PairIsSentAgainAtMostThreeTimes()
+    public async Task EachRequestsAnswersAreHandedOverBeforeTheNextRequestIsPosted()
+    {
+        var (batch, _) = Batch(250);
+        await using var answers = _sender.SendAsync(batch, CancellationToken.None).GetAsyncEnumerator();
+
+        for (var request = 1; request <= 3; request++)
+        {
+            Assert.True(await _time.Run(answers.MoveNextAsync().AsTask(), () => _relay.Holding));
+
+            // This request's answers are here, and the next request hasn't been posted.
+            Assert.Equal(request, _relay.Requests.Count);
+            Assert.Equal(batch.Skip(100 * (request - 1)).Take(100), answers.Current.Answers.Select(a => a.Delivery));
+        }
+
+        Assert.False(await _time.Run(answers.MoveNextAsync().AsTask(), () => _relay.Holding));
+        Assert.Equal(3, _relay.Requests.Count);
+    }
+
+    [Fact]
+    public async Task RetryAfterIsReadUpToTheLongestAndAnyLongerIsJustPastIt()
     {
         var (batch, _) = Batch(1);
-        _relay.Answer = r => FakeRelay.Answers(r.Pairs.Select(_ => "again"), retryAfter: 60);
-
-        var outcomes = await Send(batch);
-
-        Assert.Equal(new[] { DeliveryOutcome.NotSent }, outcomes);
-        Assert.Equal(1 + RelaySender.MaxResends, _relay.Requests.Count);
-        Assert.Single(_relay.Requests.Select(r => r.Body).Distinct());
-        for (var i = 1; i < _relay.Requests.Count; i++)
+        foreach (var (sent, read) in new[] { (0, 0), (5, 5), (1200, 1200), (1201, 1201), (86_400, 1201) })
         {
-            Assert.Equal(_relay.Requests[i - 1].At + TimeSpan.FromSeconds(60), _relay.Requests[i].At);
+            _relay.Answer = _ => FakeRelay.Answers(new[] { "again" }, retryAfter: sent);
+            Assert.Equal(new[] { DeliveryOutcome.Again }, await Send(batch));
+            Assert.Equal(TimeSpan.FromSeconds(read), Assert.Single(Assert.Single(_answers).Answers).RetryAfter);
         }
-    }
-
-    [Fact]
-    public async Task LongestRetryAfterIsWaitedOutAndAnyLongerIsNot()
-    {
-        var (batch, _) = Batch(2);
-        _relay.Answer = r => _relay.Requests.Count == 1
-            ? FakeRelay.Answers(new[] { "again", "accepted" }, retryAfter: 1200)
-            : FakeRelay.Answers(r.Pairs.Select(_ => "accepted"));
-
-        Assert.Equal(new[] { DeliveryOutcome.Accepted, DeliveryOutcome.Accepted }, await Send(batch));
-        Assert.Equal(_relay.Requests[0].At + RelaySender.LongestRetryAfter, _relay.Requests[1].At);
-
-        _relay.Requests.Clear();
-        _relay.Answer = r => FakeRelay.Answers(new[] { "again", "accepted" }, retryAfter: 1201);
-
-        Assert.Equal(new[] { DeliveryOutcome.NotSent, DeliveryOutcome.Accepted }, await Send(batch));
-        Assert.Single(_relay.Requests);
     }
 
     public static TheoryData<int> FaultStatuses() => new() { 500, 502, 503, 429, 401, 403, 301, 307, 308, 204 };
@@ -169,50 +142,58 @@ public sealed class RelaySenderTests : IDisposable
     public async Task RelayFaultIsAgainForEveryPair(int status)
     {
         var (batch, _) = Batch(2);
-        _relay.Answer = r => _relay.Requests.Count == 1
-            ? Redirecting((HttpStatusCode)status)
-            : FakeRelay.Answers(r.Pairs.Select(_ => "accepted"));
+        _relay.Answer = _ => Redirecting((HttpStatusCode)status);
+
+        // A redirect among them: it is never followed.
+        await AssertAgainForEveryPairInSixtySeconds(batch);
+        Assert.Equal(PushUri, Assert.Single(_relay.Requests).Uri);
+    }
+
+    [Theory]
+    [InlineData("a 503")]
+    [InlineData("no connection")]
+    [InlineData("an answer it can't read")]
+    public async Task RequestWithNoUsableAnswerDoesntStopTheRequestsAfterIt(string what)
+    {
+        var (batch, _) = Batch(250);
+        _relay.Answer = r => _relay.Requests.Count != 2
+            ? FakeRelay.Answers(r.Pairs.Select(_ => "accepted"))
+            : what switch
+            {
+                "a 503" => FakeRelay.Status(HttpStatusCode.ServiceUnavailable),
+                "no connection" => throw new HttpRequestException("no route"),
+                _ => FakeRelay.Status(HttpStatusCode.OK, "not json"),
+            };
 
         var outcomes = await Send(batch);
 
-        Assert.Equal(new[] { DeliveryOutcome.Accepted, DeliveryOutcome.Accepted }, outcomes);
-        Assert.Equal(2, _relay.Requests.Count);
-        Assert.All(_relay.Requests, r => Assert.Equal(PushUri, r.Uri));
-        Assert.Equal(_relay.Requests[0].Body, _relay.Requests[1].Body);
-        Assert.Equal(_relay.Requests[0].At + RelaySender.TransientRetryAfter, _relay.Requests[1].At);
-    }
-
-    [Fact]
-    public async Task RelayThatKeepsFailingLeavesEveryPairNotSent()
-    {
-        var (batch, _) = Batch(2);
-        _relay.Answer = _ => FakeRelay.Status(HttpStatusCode.ServiceUnavailable);
-
-        Assert.Equal(new[] { DeliveryOutcome.NotSent, DeliveryOutcome.NotSent }, await Send(batch));
-        Assert.Equal(1 + RelaySender.MaxResends, _relay.Requests.Count);
+        Assert.Equal(new[] { 100, 100, 50 }, _relay.Requests.Select(r => r.Pairs.Count));
+        Assert.Equal(_relay.Requests[1].At + RelaySender.RequestGap, _relay.Requests[2].At);
+        Assert.All(outcomes.Take(100).Concat(outcomes.Skip(200)), o => Assert.Equal(DeliveryOutcome.Accepted, o));
+        Assert.All(outcomes.Skip(100).Take(100), o => Assert.Equal(DeliveryOutcome.Again, o));
+        Assert.Equal(new[] { true, false, true }, _answers.Select(r => r.FromRelay));
+        Assert.All(_answers[1].Answers, a => Assert.Equal(RelaySender.TransientRetryAfter, a.RetryAfter));
     }
 
     [Fact]
     public async Task NoConnectionIsAgainForEveryPair()
     {
-        var (batch, _) = Batch(1);
-        _relay.Answer = r => _relay.Requests.Count == 1
-            ? throw new HttpRequestException("no route")
-            : FakeRelay.Answers(r.Pairs.Select(_ => "accepted"));
+        var (batch, _) = Batch(2);
+        _relay.Answer = _ => throw new HttpRequestException("no route");
 
-        Assert.Equal(new[] { DeliveryOutcome.Accepted }, await Send(batch));
-        Assert.Equal(_relay.Requests[0].At + RelaySender.TransientRetryAfter, _relay.Requests[1].At);
+        await AssertAgainForEveryPairInSixtySeconds(batch);
     }
 
     [Fact]
     public async Task RequestThatTimesOutIsAgainForEveryPair()
     {
-        var (batch, _) = Batch(1);
-        _relay.Answer = r => _relay.Requests.Count == 1 ? null : FakeRelay.Answers(r.Pairs.Select(_ => "accepted"));
+        var (batch, _) = Batch(2);
+        var sent = _time.Now;
+        _relay.Answer = _ => null;
 
-        Assert.Equal(new[] { DeliveryOutcome.Accepted }, await Send(batch));
+        await AssertAgainForEveryPairInSixtySeconds(batch);
         Assert.Equal(1, _relay.Cancelled);
-        Assert.Equal(_relay.Requests[0].At + RelaySender.RequestTimeout + RelaySender.TransientRetryAfter, _relay.Requests[1].At);
+        Assert.Equal(sent + RelaySender.RequestTimeout, _time.Now);
     }
 
     public static TheoryData<string> UnreadableAnswers() => new()
@@ -231,37 +212,31 @@ public sealed class RelaySenderTests : IDisposable
     public async Task AnswerThatIsntOnePerPairIsAgainForEveryPair(string body)
     {
         var (batch, _) = Batch(2);
-        _relay.Answer = r => _relay.Requests.Count == 1
-            ? FakeRelay.Status(HttpStatusCode.OK, body)
-            : FakeRelay.Answers(r.Pairs.Select(_ => "accepted"));
+        _relay.Answer = _ => FakeRelay.Status(HttpStatusCode.OK, body);
 
-        Assert.Equal(new[] { DeliveryOutcome.Accepted, DeliveryOutcome.Accepted }, await Send(batch));
-        Assert.Equal(_relay.Requests[0].At + RelaySender.TransientRetryAfter, _relay.Requests[1].At);
+        await AssertAgainForEveryPairInSixtySeconds(batch);
     }
 
     [Fact]
     public async Task AnswerTooLongToReadIsAgainForEveryPair()
     {
-        var (batch, _) = Batch(1);
-        var huge = "{\"answers\":[\"accepted\"],\"pad\":\"" + new string('a', RelaySender.MaxAnswerBytes) + "\"}";
-        _relay.Answer = r => _relay.Requests.Count == 1
-            ? FakeRelay.Status(HttpStatusCode.OK, huge)
-            : FakeRelay.Answers(r.Pairs.Select(_ => "accepted"));
+        var (batch, _) = Batch(2);
+        var huge = "{\"answers\":[\"accepted\",\"accepted\"],\"pad\":\"" + new string('a', RelaySender.MaxAnswerBytes) + "\"}";
+        _relay.Answer = _ => FakeRelay.Status(HttpStatusCode.OK, huge);
 
-        Assert.Equal(new[] { DeliveryOutcome.Accepted }, await Send(batch));
-        Assert.Equal(2, _relay.Requests.Count);
+        await AssertAgainForEveryPairInSixtySeconds(batch);
     }
 
     [Fact]
     public async Task MissingRetryAfterIsSixtySeconds()
     {
         var (batch, _) = Batch(1);
-        _relay.Answer = r => _relay.Requests.Count == 1
-            ? FakeRelay.Status(HttpStatusCode.OK, "{\"answers\":[\"again\"]}")
-            : FakeRelay.Answers(r.Pairs.Select(_ => "accepted"));
+        _relay.Answer = _ => FakeRelay.Status(HttpStatusCode.OK, "{\"answers\":[\"again\"]}");
 
-        Assert.Equal(new[] { DeliveryOutcome.Accepted }, await Send(batch));
-        Assert.Equal(_relay.Requests[0].At + TimeSpan.FromSeconds(60), _relay.Requests[1].At);
+        Assert.Equal(new[] { DeliveryOutcome.Again }, await Send(batch));
+        var request = Assert.Single(_answers);
+        Assert.True(request.FromRelay);
+        Assert.Equal(TimeSpan.FromSeconds(60), Assert.Single(request.Answers).RetryAfter);
     }
 
     [Fact]
@@ -274,6 +249,26 @@ public sealed class RelaySenderTests : IDisposable
 
         Assert.Single(_relay.Requests);
         Assert.All(outcomes, o => Assert.Equal(DeliveryOutcome.NotSent, o));
+        Assert.False(Assert.Single(_answers).FromRelay);
+    }
+
+    [Theory]
+    [InlineData(404, DeliveryOutcome.NotSent)]
+    [InlineData(400, DeliveryOutcome.Refused)]
+    public async Task RequestThatEndsTheBatchLeavesTheEarlierAnswersAsTheyWere(int status, DeliveryOutcome rest)
+    {
+        var (batch, _) = Batch(250);
+        _relay.Answer = r => _relay.Requests.Count == 1
+            ? FakeRelay.Answers(r.Pairs.Select(_ => "accepted"))
+            : FakeRelay.Status((HttpStatusCode)status, "{\"error\":\"unknown_version\"}");
+
+        var outcomes = await Send(batch);
+
+        Assert.Equal(2, _relay.Requests.Count);
+        Assert.All(outcomes.Take(100), o => Assert.Equal(DeliveryOutcome.Accepted, o));
+        Assert.All(outcomes.Skip(100), o => Assert.Equal(rest, o));
+        Assert.Equal(new[] { true, false }, _answers.Select(r => r.FromRelay));
+        Assert.Equal(new[] { 100, 150 }, _answers.Select(r => r.Answers.Count));
     }
 
     [Theory]
@@ -289,6 +284,7 @@ public sealed class RelaySenderTests : IDisposable
 
         Assert.Single(_relay.Requests);
         Assert.All(outcomes, o => Assert.Equal(DeliveryOutcome.Refused, o));
+        Assert.False(Assert.Single(_answers).FromRelay);
     }
 
     [Fact]
@@ -358,6 +354,9 @@ public sealed class RelaySenderTests : IDisposable
 
         Assert.Equal(new[] { DeliveryOutcome.Refused, DeliveryOutcome.Refused, DeliveryOutcome.Refused, DeliveryOutcome.Accepted }, outcomes);
         Assert.Equal(new[] { batch[3].Subscription.Handle }, Assert.Single(_relay.Requests).Pairs.Select(p => p.Handle));
+
+        // The relay never saw the three: their answer isn't one of its own.
+        Assert.Equal(new[] { false, true }, _answers.Select(r => r.FromRelay));
     }
 
     [Fact]
@@ -379,7 +378,7 @@ public sealed class RelaySenderTests : IDisposable
         using var sender = new RelaySender(new FinlySettings(() => _configuration), _time, NullLogger<RelaySender>.Instance, _relay);
         var (batch, _) = Batch(1);
 
-        await _time.Run(sender.SendAsync(batch, CancellationToken.None), () => _relay.Holding);
+        await _time.Run(Collect(sender.SendAsync(batch, CancellationToken.None)), () => _relay.Holding);
 
         Assert.Equal(new Uri("https://getfinly.app/apns/v1/push"), Assert.Single(_relay.Requests).Uri);
     }
@@ -440,7 +439,7 @@ public sealed class RelaySenderTests : IDisposable
         _relay.Answer = _ => null;
         using var stopping = new CancellationTokenSource();
 
-        var send = _sender.SendAsync(batch, stopping.Token);
+        var send = Collect(_sender.SendAsync(batch, stopping.Token));
         Assert.False(send.IsCompleted);
         stopping.Cancel();
 
@@ -454,8 +453,39 @@ public sealed class RelaySenderTests : IDisposable
         return response;
     }
 
-    private Task<IReadOnlyList<DeliveryOutcome>> Send(IReadOnlyList<Delivery> batch) =>
-        _time.Run(_sender.SendAsync(batch, CancellationToken.None), () => _relay.Holding);
+    /// <summary>Sends a batch to its end, keeps each request's answers, and gives each delivery's outcome in the batch's order.</summary>
+    private async Task<IReadOnlyList<DeliveryOutcome>> Send(IReadOnlyList<Delivery> batch)
+    {
+        _answers = await _time.Run(Collect(_sender.SendAsync(batch, CancellationToken.None)), () => _relay.Holding);
+        var answers = _answers.SelectMany(r => r.Answers).ToList();
+
+        // Every delivery is answered once.
+        Assert.Equal(batch.Count, answers.Count);
+        return batch.Select(d => answers.Single(a => ReferenceEquals(a.Delivery, d)).Outcome).ToList();
+    }
+
+    private static async Task<List<RequestAnswers>> Collect(IAsyncEnumerable<RequestAnswers> answers)
+    {
+        var all = new List<RequestAnswers>();
+        await foreach (var request in answers)
+        {
+            all.Add(request);
+        }
+
+        return all;
+    }
+
+    /// <summary>The request failed as a whole: one request, and every pair handed back to send again in 60 seconds.</summary>
+    private async Task AssertAgainForEveryPairInSixtySeconds(IReadOnlyList<Delivery> batch)
+    {
+        var outcomes = await Send(batch);
+
+        Assert.All(outcomes, o => Assert.Equal(DeliveryOutcome.Again, o));
+        Assert.Single(_relay.Requests);
+        var request = Assert.Single(_answers);
+        Assert.False(request.FromRelay);
+        Assert.All(request.Answers, a => Assert.Equal(RelaySender.TransientRetryAfter, a.RetryAfter));
+    }
 
     /// <summary>A batch to as many subscriptions, each with its own key and a message of one movie.</summary>
     private (List<Delivery> Batch, List<KeyPair> Keys) Batch(int count, int handleLength = 0)

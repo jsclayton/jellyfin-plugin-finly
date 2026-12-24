@@ -2,6 +2,10 @@
 
 `just release <version>` takes the release notes from the section headed `## <version>`. It refuses a version that has no section here, or an empty one.
 
+## 1.1.2
+
+- A push that the relay asks the plugin to send again later no longer holds up the pushes for everyone else on the server.
+
 ## 1.1.1
 
 - Release builds no longer carry the path of the folder they were built in. The build fails if a packaged DLL still holds one.

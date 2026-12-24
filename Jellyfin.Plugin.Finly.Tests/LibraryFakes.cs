@@ -137,12 +137,16 @@ internal sealed class NewsServer : IDisposable
     };
 
     private readonly TestServer _server;
+    private readonly List<Task> _runs = new();
+
+    // Whether the sender is the plugin's own, whose requests wait for each other.
+    private readonly bool _waits;
     private int _rows;
 
     /// <summary>Initializes a new instance of the <see cref="NewsServer"/> class.</summary>
-    /// <param name="sender">Makes the sender from the plugin's settings. None means a <see cref="RecordingSender"/>.</param>
+    /// <param name="sender">Makes the sender from the plugin's settings and the server's clock. None means a <see cref="RecordingSender"/>.</param>
     /// <param name="relay">A stand-in relay. None means Finly's relay.</param>
-    public NewsServer(Func<Configuration.FinlySettings, IBatchSender>? sender = null, string relay = Jellyfin.Plugin.Finly.Configuration.FinlySettings.FinlyRelay)
+    public NewsServer(Func<Configuration.FinlySettings, QueueTime, IBatchSender>? sender = null, string relay = Jellyfin.Plugin.Finly.Configuration.FinlySettings.FinlyRelay)
     {
         _server = new TestServer(relay);
         BaseItem.LibraryManager = Library.Manager;
@@ -164,9 +168,11 @@ internal sealed class NewsServer : IDisposable
             _ => throw new NotSupportedException(m.Name),
         });
 
-        Batcher = new Batcher(_server.Subscriptions, Library.Manager, Users, sender?.Invoke(_server.Settings) ?? Sender, _server.Settings, Time, NullLogger<Batcher>.Instance);
+        _waits = sender is not null;
+        Batcher = new Batcher(_server.Subscriptions, Library.Manager, Users, sender?.Invoke(_server.Settings, Time) ?? Sender, _server.Settings, Time, BatcherLogger);
         Listener = new NewContentListener(Library.Manager, Batcher, Time, Logger);
         Listener.StartAsync(CancellationToken.None).GetAwaiter().GetResult();
+        Timer = Time.Timers[^1];
 
         Movies = Library.Put(NewLibrary("Movies"));
         Shows = Library.Put(NewLibrary("Shows"));
@@ -189,7 +195,15 @@ internal sealed class NewsServer : IDisposable
 
     public RecordingLogger<NewContentListener> Logger { get; } = new();
 
-    public ManualTime Time => _server.Time;
+    public RecordingLogger<Batcher> BatcherLogger { get; } = new();
+
+    public QueueTime Time => _server.Time;
+
+    /// <summary>Gets the listener's timer. It fires only when a test says so: <see cref="Tick"/>, or <see cref="RunTo"/>.</summary>
+    public QueueTimer Timer { get; }
+
+    /// <summary>Gets or sets whether the relay holds a request it will never answer, so that its timeout may fire.</summary>
+    public Func<bool> Holding { get; set; } = () => false;
 
     public FakeDeviceManager Devices => _server.Devices;
 
@@ -198,6 +212,12 @@ internal sealed class NewsServer : IDisposable
     public Configuration.PluginConfiguration Configuration => _server.Configuration;
 
     public Configuration.FinlySettings Settings => _server.Settings;
+
+    /// <summary>Gets the subscriptions file.</summary>
+    public SubscriptionStore Store => _server.Store;
+
+    /// <summary>The dashboard page's state, as an admin reads it.</summary>
+    public Answer Admin() => _server.Admin();
 
     public CollectionFolder Movies { get; }
 
@@ -260,8 +280,11 @@ internal sealed class NewsServer : IDisposable
 
     public void Advance(TimeSpan by) => Time.Now += by;
 
-    /// <summary>The timer fires, as Jellyfin's would.</summary>
-    public Task Tick() => Listener.TickAsync();
+    /// <summary>
+    /// The timer fires, as Jellyfin's would. With the recording sender, a run has nothing to wait for: one that
+    /// waits anyway fails the test, where awaiting it would hang.
+    /// </summary>
+    public Task Tick() => _waits ? Listener.TickAsync() : NoWait(Listener.TickAsync());
 
     /// <summary>The adds go quiet: the quiet wait passes and the timer fires.</summary>
     public Task Quiet()
@@ -269,6 +292,66 @@ internal sealed class NewsServer : IDisposable
         Advance(Burst.QuietWait);
         return Tick();
     }
+
+    private async Task NoWait(Task run)
+    {
+        if (!await Time.RunUpTo(run, TimeSpan.Zero))
+        {
+            throw new InvalidOperationException("The run waits for " + Time.Next(t => t.IsWait)?.Length + ", and nothing in this test moves the clock.");
+        }
+    }
+
+    /// <summary>Runs a task to its end, firing each of its waits, however long (<see cref="QueueTime.Run(Task, Func{bool}?)"/>).</summary>
+    public Task Run(Task task) => Time.Run(task, Holding);
+
+    /// <summary>
+    /// Time passes until <paramref name="until"/>, as on a real server: the listener's timer and every wait due by
+    /// then fire in their order, and each run goes on until it ends or reaches a wait that ends later. A request the
+    /// relay holds times out if its time comes.
+    /// </summary>
+    public async Task RunTo(DateTimeOffset until)
+    {
+        for (var turns = 0; ; turns++)
+        {
+            if (turns > 30_000)
+            {
+                throw new InvalidOperationException("Time never got there.");
+            }
+
+            bool Blocks(QueueTimer t) => t.IsWait || (t.IsTimeout && Holding());
+            if (Time.Next(t => t == Timer || Blocks(t)) is { } next && next.DueAt <= until)
+            {
+                if (next != Timer)
+                {
+                    Time.FireNext(t => t == next);
+                }
+                else if (Time.Take(next))
+                {
+                    // As the timer's callback does, keeping the run's task.
+                    _runs.Add(Listener.TickAsync());
+                }
+
+                continue;
+            }
+
+            _runs.RemoveAll(r => r.IsCompleted);
+            if (_runs.Count == 0 || Time.Next(Blocks) is not null)
+            {
+                break;
+            }
+
+            // A run is at work on another thread: let it reach its next wait.
+            await Task.Delay(1);
+        }
+
+        if (until > Time.Now)
+        {
+            Time.Now = until;
+        }
+    }
+
+    /// <summary>Time passes: <see cref="RunTo"/>, this long from now.</summary>
+    public Task RunFor(TimeSpan time) => RunTo(Time.Now + time);
 
     /// <summary>The titles each subscription got in the batch, by handle.</summary>
     public static Dictionary<string, Delivery> ByHandle(IReadOnlyList<Delivery> batch) =>
@@ -282,16 +365,38 @@ internal sealed class NewsServer : IDisposable
     }
 }
 
-/// <summary>The sender seam, recording each batch it is handed, and answering as the test says.</summary>
+/// <summary>
+/// The sender seam, recording each batch it is handed, and answering as the test says: every delivery in requests of
+/// <see cref="PerRequest"/>, each answered as the relay would.
+/// </summary>
 internal sealed class RecordingSender : IBatchSender
 {
     public List<IReadOnlyList<Delivery>> Batches { get; } = new();
 
     public Func<Delivery, DeliveryOutcome> Answer { get; set; } = _ => DeliveryOutcome.Accepted;
 
+    /// <summary>Gets or sets the wait an <see cref="DeliveryOutcome.Again"/> asks for.</summary>
+    public TimeSpan RetryAfter { get; set; } = TimeSpan.FromSeconds(60);
+
+    /// <summary>Gets or sets how many deliveries one request holds.</summary>
+    public int PerRequest { get; set; } = 100;
+
+    /// <summary>Gets or sets a value indicating whether the relay answered each pair itself.</summary>
+    public bool FromRelay { get; set; } = true;
+
+    /// <summary>Gets or sets what the sender throws when it is handed a batch, when it should.</summary>
     public Exception? Failure { get; set; }
 
-    public Task<IReadOnlyList<DeliveryOutcome>> SendAsync(IReadOnlyList<Delivery> batch, CancellationToken cancellationToken)
+    /// <summary>Gets or sets what the sender throws after its first request's answers, when it should.</summary>
+    public Exception? FailureAfterTheFirstRequest { get; set; }
+
+    /// <summary>Gets or sets what the sender waits for before its first request, so a test can keep a run going.</summary>
+    public Task? Until { get; set; }
+
+    /// <summary>Gets or sets answers the sender hands over as they are, in place of its own.</summary>
+    public Func<IReadOnlyList<Delivery>, IEnumerable<RequestAnswers>>? Raw { get; set; }
+
+    public IAsyncEnumerable<RequestAnswers> SendAsync(IReadOnlyList<Delivery> batch, CancellationToken cancellationToken)
     {
         Batches.Add(batch);
         if (Failure is not null)
@@ -299,6 +404,29 @@ internal sealed class RecordingSender : IBatchSender
             throw Failure;
         }
 
-        return Task.FromResult<IReadOnlyList<DeliveryOutcome>>(batch.Select(Answer).ToArray());
+        return Requests(batch);
+    }
+
+    private async IAsyncEnumerable<RequestAnswers> Requests(IReadOnlyList<Delivery> batch)
+    {
+        await (Until ?? Task.CompletedTask);
+        if (Raw is not null)
+        {
+            foreach (var answers in Raw(batch))
+            {
+                yield return answers;
+            }
+
+            yield break;
+        }
+
+        foreach (var request in batch.Chunk(PerRequest))
+        {
+            yield return new RequestAnswers(request.Select(d => new DeliveryAnswer(d, Answer(d), RetryAfter)).ToArray(), FromRelay);
+            if (FailureAfterTheFirstRequest is not null)
+            {
+                throw FailureAfterTheFirstRequest;
+            }
+        }
     }
 }

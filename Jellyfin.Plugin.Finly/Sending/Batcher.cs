@@ -13,11 +13,34 @@ namespace Jellyfin.Plugin.Finly.Sending;
 
 /// <summary>
 /// Turns a burst of new items into one batch: who may see what, each subscription's pending titles, and the
-/// pushes-per-hour limit (PROTOCOL.md § 12.4 and § 12.5). The batch goes to an <see cref="IBatchSender"/>.
-/// One run at a time.
+/// pushes-per-hour limit (PROTOCOL.md § 12.4 and § 12.5). The batch goes to an <see cref="IBatchSender"/>, and each
+/// request's answers are applied as they arrive (§ 12.6). One run at a time.
 /// </summary>
+/// <remarks>
+/// A run holds the batcher's lock, so nothing else is sent until it ends. It never waits more than
+/// <see cref="LongestWaitInLine"/> at a time for a pair to send again: a pair asked to wait longer goes back to its
+/// subscription's pending titles, and a later run sends it.
+/// </remarks>
 public sealed class Batcher
 {
+    /// <summary>
+    /// How many times a subscription's titles are sent again after an <c>again</c>, before they wait for its next
+    /// slot (PROTOCOL.md § 12.6).
+    /// </summary>
+    public const int MaxResends = 3;
+
+    /// <summary>
+    /// The longest <c>retryAfter</c> a re-send waits out: the longest the protocol names (Apple's
+    /// <c>TooManyRequests</c>). Titles asked to wait longer wait for their subscription's next slot instead.
+    /// </summary>
+    public static readonly TimeSpan LongestRetryAfter = TimeSpan.FromSeconds(1200);
+
+    /// <summary>
+    /// The longest <c>retryAfter</c> a run waits out itself, holding up everything else. Past it, the run goes on
+    /// without the pair.
+    /// </summary>
+    public static readonly TimeSpan LongestWaitInLine = TimeSpan.FromSeconds(5);
+
     private readonly SubscriptionService _subscriptions;
     private readonly ILibraryManager _library;
     private readonly IUserManager _users;
@@ -28,6 +51,7 @@ public sealed class Batcher
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Dictionary<SignInKey, PendingTitles> _pending = new();
     private readonly Pacing _pacing = new();
+    private readonly Parking _parking = new();
     private readonly Lock _slotLock = new();
     private DateTimeOffset? _nextSlot;
 
@@ -58,8 +82,8 @@ public sealed class Batcher
     }
 
     /// <summary>
-    /// Gets when a subscription held by pacing, or by a send that didn't go, may next be sent, or <c>null</c> when
-    /// none waits.
+    /// Gets when a subscription held by pacing, by a send that didn't go through, or by parking may next be sent,
+    /// as of the last run, or <c>null</c> when none waits.
     /// </summary>
     public DateTimeOffset? NextSlot
     {
@@ -74,7 +98,7 @@ public sealed class Batcher
 
     /// <summary>
     /// A burst ended: read each item again, work out who may see it, add the titles to each subscription's pending
-    /// titles, and send every subscription whose pacing allows it (PROTOCOL.md § 12.4).
+    /// titles, and send every subscription that isn't held (PROTOCOL.md § 12.4 and § 12.5).
     /// </summary>
     /// <param name="items">The burst's items, in the order they were first added.</param>
     /// <param name="cancellationToken">Stops the run when the server stops.</param>
@@ -137,8 +161,9 @@ public sealed class Batcher
     }
 
     /// <summary>
-    /// A held subscription's slot came: check every sign-in again, and send each subscription whose pacing now
-    /// allows it (PROTOCOL.md § 12.5).
+    /// A held subscription's time may have come: if one may now be sent, check every sign-in again, and send each
+    /// subscription that may (PROTOCOL.md § 12.5). Either way <see cref="NextSlot"/> is worked out again, with the
+    /// clock as it is now.
     /// </summary>
     /// <param name="cancellationToken">Stops the run when the server stops.</param>
     /// <returns>A task that ends with the run.</returns>
@@ -153,7 +178,7 @@ public sealed class Batcher
                 return;
             }
 
-            if (_pending.Count == 0)
+            if (EarliestSlot() is not { } slot || slot > _time.GetUtcNow())
             {
                 return;
             }
@@ -259,16 +284,66 @@ public sealed class Batcher
         }
     }
 
+    /// <summary>
+    /// Sends every subscription that may be sent now, then again each one the relay asked for again within
+    /// <see cref="LongestWaitInLine"/>, until none is left that the run should wait for (PROTOCOL.md § 12.6).
+    /// </summary>
     private async Task SendDueAsync(IReadOnlyList<Subscription> subscriptions, CancellationToken cancellationToken)
     {
+        while (true)
+        {
+            var inLine = await SendBatchAsync(subscriptions, cancellationToken).ConfigureAwait(false);
+            if (inLine.Count == 0)
+            {
+                return;
+            }
+
+            // Each of these waits at most 5 seconds from its answer, so the last of them is at most 5 seconds away.
+            var now = _time.GetUtcNow();
+            var wait = inLine.Max(p => p.NotBefore(now)) - now;
+            if (wait > TimeSpan.Zero)
+            {
+                await Task.Delay(wait < LongestWaitInLine ? wait : LongestWaitInLine, _time, cancellationToken).ConfigureAwait(false);
+            }
+
+            // The wait is over even if the clock has since gone back.
+            foreach (var pending in inLine)
+            {
+                pending.Release();
+            }
+
+            // What comes back is checked as anything is: sending is on, the sign-in is there, the user may be sent to.
+            if (!_settings.Enabled)
+            {
+                _pending.Clear();
+                return;
+            }
+
+            subscriptions = _subscriptions.Prune();
+        }
+    }
+
+    /// <summary>
+    /// Builds one batch from the pending titles of every subscription that may be sent now, hands it to the sender,
+    /// and applies each request's answers as they arrive.
+    /// </summary>
+    /// <returns>The pending titles the relay asked for again soon enough that the run waits for them.</returns>
+    private async Task<List<PendingTitles>> SendBatchAsync(IReadOnlyList<Subscription> subscriptions, CancellationToken cancellationToken)
+    {
         var now = _time.GetUtcNow();
-        var live = subscriptions.Select(SignInKey.Of).ToHashSet();
-        foreach (var key in _pending.Keys.Where(k => !live.Contains(k)).ToList())
+        var live = new Dictionary<SignInKey, string>();
+        foreach (var subscription in subscriptions)
+        {
+            live[SignInKey.Of(subscription)] = subscription.Handle;
+        }
+
+        foreach (var key in _pending.Keys.Where(k => !live.ContainsKey(k)).ToList())
         {
             _pending.Remove(key);
         }
 
-        _pacing.Forget(live, now);
+        _pacing.Forget(live.Keys.ToHashSet(), now);
+        _parking.Forget(live, now);
 
         var users = new Dictionary<Guid, User?>();
         var batch = new List<Delivery>();
@@ -296,83 +371,226 @@ public sealed class Batcher
                 continue;
             }
 
+            // Built now, from the titles as they are now: a pair that comes back carries what was added meanwhile.
             batch.Add(new Delivery(subscription, pending.ToMessage()));
+            _parking.Sent(key, subscription.Handle);
         }
 
+        var inLine = new List<PendingTitles>();
         if (batch.Count == 0)
         {
-            return;
+            return inLine;
         }
 
-        var outcomes = await SendAsync(batch, cancellationToken).ConfigureAwait(false);
-        var at = _time.GetUtcNow();
-        var counts = new int[4];
-        for (var i = 0; i < batch.Count; i++)
+        var tally = new Tally();
+        var unanswered = new HashSet<Delivery>(batch, ReferenceEqualityComparer.Instance);
+        var answers = Open(batch, cancellationToken);
+        try
         {
-            var key = SignInKey.Of(batch[i].Subscription);
-            var outcome = outcomes[i];
-            counts[(int)outcome]++;
-            switch (outcome)
+            while (answers is not null && await NextAsync(answers, cancellationToken).ConfigureAwait(false) is { } request)
             {
-                case DeliveryOutcome.Accepted:
-                    _pending.Remove(key);
-                    _pacing.Count(key, at);
-                    break;
-                case DeliveryOutcome.Refused:
-                    _pending.Remove(key);
-                    break;
-                case DeliveryOutcome.Gone:
-                    _pending.Remove(key);
-                    _subscriptions.Delete(batch[i].Subscription);
-                    break;
-                default:
-                    // The relay was busy, not wrong: keep the titles for the next slot, and count no push.
-                    if (_pending.TryGetValue(key, out var pending))
-                    {
-                        pending.NotBefore = at + Pacing.Gap;
-                    }
-
-                    break;
+                // Applied now, before the sender's next request: what the relay has answered stays answered,
+                // whatever becomes of the rest of the batch.
+                Apply(request, unanswered, tally, inLine);
             }
+        }
+        finally
+        {
+            if (answers is not null)
+            {
+                await CloseAsync(answers).ConfigureAwait(false);
+            }
+        }
+
+        // What the sender never answered wasn't sent.
+        var at = _time.GetUtcNow();
+        foreach (var delivery in unanswered)
+        {
+            Keep(new DeliveryAnswer(delivery, DeliveryOutcome.NotSent), fromRelay: false, at, tally, inLine);
         }
 
         _logger.LogInformation(
             "Finly handed a batch of {Count} on: {Accepted} accepted, {Refused} refused, {Gone} gone, {NotSent} not sent",
             batch.Count,
-            counts[(int)DeliveryOutcome.Accepted],
-            counts[(int)DeliveryOutcome.Refused],
-            counts[(int)DeliveryOutcome.Gone],
-            counts[(int)DeliveryOutcome.NotSent]);
+            tally.Accepted,
+            tally.Refused,
+            tally.Gone,
+            batch.Count - tally.Accepted - tally.Refused - tally.Gone);
+        if (tally.Parked > 0)
+        {
+            _logger.LogInformation(
+                "Finly parked {Count} subscriptions: for a day the relay asked for their pushes again while it answered others. Each is now tried once a day",
+                tally.Parked);
+        }
+
+        if (tally.Through > 0)
+        {
+            _logger.LogInformation("Finly got through to {Count} parked subscriptions, which are sent to as usual again", tally.Through);
+        }
+
+        return inLine;
     }
 
-    /// <summary>Hands the batch to the sender. A sender that fails, or answers the wrong number, sent nothing.</summary>
-    private async Task<IReadOnlyList<DeliveryOutcome>> SendAsync(List<Delivery> batch, CancellationToken cancellationToken)
+    /// <summary>Hands the batch to the sender. A sender that fails sent nothing.</summary>
+    private IAsyncEnumerator<RequestAnswers>? Open(List<Delivery> batch, CancellationToken cancellationToken)
     {
         try
         {
-            var outcomes = await _sender.SendAsync(batch, cancellationToken).ConfigureAwait(false);
-            if (outcomes.Count == batch.Count && outcomes.All(o => Enum.IsDefined(o)))
-            {
-                return outcomes;
-            }
-
-            _logger.LogWarning("Finly's sender answered {Answers} outcomes for {Count} deliveries, so none counts as sent", outcomes.Count, batch.Count);
+            return _sender.SendAsync(batch, cancellationToken).GetAsyncEnumerator(cancellationToken);
         }
         catch (Exception e) when (e is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             _logger.LogWarning("Finly couldn't send a batch: {Kind}", e.GetType().Name);
+            return null;
         }
-
-        return batch.Select(_ => DeliveryOutcome.NotSent).ToArray();
     }
 
+    /// <summary>
+    /// The next request's answers, or <c>null</c> when the sender has no more. A sender that fails sent nothing
+    /// more: what it has answered stays applied. Only the server stopping ends it with an exception.
+    /// </summary>
+    private async Task<RequestAnswers?> NextAsync(IAsyncEnumerator<RequestAnswers> answers, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await answers.MoveNextAsync().ConfigureAwait(false) ? answers.Current : null;
+        }
+        catch (Exception e) when (e is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning("Finly couldn't finish sending a batch: {Kind}", e.GetType().Name);
+            return null;
+        }
+    }
+
+    private async Task CloseAsync(IAsyncEnumerator<RequestAnswers> answers)
+    {
+        try
+        {
+            await answers.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning("Finly couldn't end a send cleanly: {Kind}", e.GetType().Name);
+        }
+    }
+
+    /// <summary>Applies one request's answers (PROTOCOL.md § 12.6, step 4), and counts strikes (§ 12.5).</summary>
+    private void Apply(RequestAnswers request, HashSet<Delivery> unanswered, Tally tally, List<PendingTitles> inLine)
+    {
+        var at = _time.GetUtcNow();
+        if (request.Answers is not { } answers)
+        {
+            return;
+        }
+
+        // An answer for a delivery that isn't this batch's, or a second answer for one, counts for nothing.
+        var mine = answers.Where(a => a.Delivery is not null && unanswered.Remove(a.Delivery)).ToList();
+
+        // The relay's real answers first: an again in the same request is judged with them counted.
+        if (request.FromRelay)
+        {
+            foreach (var answer in mine.Where(a => IsReal(a.Outcome)))
+            {
+                if (_parking.Answered(SignInKey.Of(answer.Delivery.Subscription)))
+                {
+                    tally.Through++;
+                }
+            }
+        }
+
+        foreach (var answer in mine)
+        {
+            var subscription = answer.Delivery.Subscription;
+            var key = SignInKey.Of(subscription);
+            switch (answer.Outcome)
+            {
+                case DeliveryOutcome.Accepted:
+                    _pending.Remove(key);
+                    _pacing.Count(key, at);
+                    tally.Accepted++;
+                    break;
+                case DeliveryOutcome.Refused:
+                    _pending.Remove(key);
+                    tally.Refused++;
+                    break;
+                case DeliveryOutcome.Gone:
+                    _pending.Remove(key);
+                    _subscriptions.Delete(subscription);
+                    tally.Gone++;
+                    break;
+                default:
+                    Keep(answer, request.FromRelay, at, tally, inLine);
+                    break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// A delivery wasn't sent: the relay was busy, not wrong. Its titles are kept, no push is counted, and they
+    /// wait: a parked subscription for its next daily try, any other for the answer's <c>retryAfter</c>, or for its
+    /// next slot once it has been sent again 3 times.
+    /// </summary>
+    private void Keep(DeliveryAnswer answer, bool fromRelay, DateTimeOffset at, Tally tally, List<PendingTitles> inLine)
+    {
+        var subscription = answer.Delivery.Subscription;
+        var key = SignInKey.Of(subscription);
+        if (!_pending.TryGetValue(key, out var pending))
+        {
+            return;
+        }
+
+        if (_parking.IsParked(key))
+        {
+            // One send, no re-send, and a day until the next.
+            _parking.Tried(key, at);
+            pending.Release();
+            pending.Resends = 0;
+            return;
+        }
+
+        if (fromRelay && answer.Outcome == DeliveryOutcome.Again && _parking.Again(key, subscription.Handle, at))
+        {
+            tally.Parked++;
+            pending.Release();
+            pending.Resends = 0;
+            return;
+        }
+
+        if (answer.Outcome == DeliveryOutcome.Again && pending.Resends < MaxResends && answer.RetryAfter <= LongestRetryAfter)
+        {
+            pending.Resends++;
+            pending.Hold(at, answer.RetryAfter);
+            if (answer.RetryAfter <= LongestWaitInLine)
+            {
+                inLine.Add(pending);
+            }
+
+            return;
+        }
+
+        // The next slot, where the count of re-sends starts again.
+        pending.Resends = 0;
+        pending.Hold(at, Pacing.Gap);
+    }
+
+    private static bool IsReal(DeliveryOutcome outcome) =>
+        outcome is DeliveryOutcome.Accepted or DeliveryOutcome.Refused or DeliveryOutcome.Gone;
+
+    /// <summary>
+    /// When the subscription may next be sent: the latest of its pacing slot, the wait its last send left, and, if
+    /// it is parked, its next daily try.
+    /// </summary>
     private DateTimeOffset SlotOf(SignInKey key, PendingTitles pending, DateTimeOffset now)
     {
         var slot = _pacing.NextSlot(key, now);
-        return pending.NotBefore > slot ? pending.NotBefore : slot;
+        var notBefore = pending.NotBefore(now);
+        var nextTry = _parking.NextTry(key, now);
+        slot = notBefore > slot ? notBefore : slot;
+        return nextTry > slot ? nextTry : slot;
     }
 
-    private void UpdateNextSlot()
+    /// <summary>The earliest time any subscription with pending titles may be sent, or <c>null</c> when none has any.</summary>
+    private DateTimeOffset? EarliestSlot()
     {
         var now = _time.GetUtcNow();
         DateTimeOffset? next = null;
@@ -385,9 +603,29 @@ public sealed class Batcher
             }
         }
 
+        return next;
+    }
+
+    private void UpdateNextSlot()
+    {
+        var next = EarliestSlot();
         lock (_slotLock)
         {
             _nextSlot = next;
         }
+    }
+
+    /// <summary>One batch's counts, for its log lines.</summary>
+    private sealed class Tally
+    {
+        public int Accepted { get; set; }
+
+        public int Refused { get; set; }
+
+        public int Gone { get; set; }
+
+        public int Parked { get; set; }
+
+        public int Through { get; set; }
     }
 }

@@ -78,6 +78,8 @@ image=$(unzip -p "$zip" meta.json | jq -er '.imagePath // empty') || fail "the z
 unzip -l "$zip" "$image" >/dev/null 2>&1 || fail "the zip's meta.json names $image, which the zip does not hold"
 # The licences of the third-party assemblies the zip ships require their notices in every copy.
 unzip -l "$zip" THIRD-PARTY-NOTICES.txt >/dev/null 2>&1 || fail "the zip lacks THIRD-PARTY-NOTICES.txt"
+# The plugin's own licence (GPL-3.0-only) goes with every copy too.
+unzip -l "$zip" LICENSE >/dev/null 2>&1 || fail "the zip lacks LICENSE"
 
 echo
 echo "Release $tag, at $head"

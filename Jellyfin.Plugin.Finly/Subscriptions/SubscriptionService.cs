@@ -7,6 +7,7 @@ namespace Jellyfin.Plugin.Finly.Subscriptions;
 /// <summary>
 /// Every subscription on this server, and the rules that create, renew and end them (PROTOCOL.md § 11.2,
 /// § 11.3 and § 12.2). Thread-safe: every call holds one lock, and every change is saved before it returns.
+/// A change that can't be saved fails its call and is forgotten: the next call reads the file again.
 /// When a later version of the plugin wrote the file, it holds none and changes nothing until the server restarts.
 /// </summary>
 public sealed class SubscriptionService
@@ -182,7 +183,7 @@ public sealed class SubscriptionService
                 var created = old.DeviceRowId == signIn.DeviceRowId ? old.Created : now;
                 var updated = new Subscription(signIn.UserId, signIn.DeviceId, signIn.DeviceRowId, handle, publicKey, blobVersion, created, now);
                 subscriptions[index] = updated;
-                _store.Save(subscriptions);
+                Save(subscriptions);
                 return updated;
             }
 
@@ -210,7 +211,7 @@ public sealed class SubscriptionService
 
             var added = new Subscription(signIn.UserId, signIn.DeviceId, signIn.DeviceRowId, handle, publicKey, blobVersion, now, now);
             subscriptions.Add(added);
-            _store.Save(subscriptions);
+            Save(subscriptions);
             return added;
         }
     }
@@ -227,7 +228,7 @@ public sealed class SubscriptionService
         {
             if (Subscriptions.RemoveAll(s => s.BelongsTo(signIn)) > 0)
             {
-                _store.Save(Subscriptions);
+                Save(Subscriptions);
             }
 
             return !_isLaterVersion;
@@ -245,7 +246,7 @@ public sealed class SubscriptionService
         {
             if (Subscriptions.RemoveAll(s => ReferenceEquals(s, subscription)) > 0)
             {
-                _store.Save(Subscriptions);
+                Save(Subscriptions);
             }
         }
     }
@@ -264,6 +265,23 @@ public sealed class SubscriptionService
         }
     }
 
+    /// <summary>
+    /// Saves the list. If the save fails, the list in memory, which holds a change the file doesn't, is dropped, so
+    /// the plugin never answers from a list its file doesn't hold. The next call reads the file again.
+    /// </summary>
+    private void Save(List<Subscription> subscriptions)
+    {
+        try
+        {
+            _store.Save(subscriptions);
+        }
+        catch
+        {
+            _subscriptions = null;
+            throw;
+        }
+    }
+
     private void PruneLocked(DateTimeOffset now)
     {
         var subscriptions = Subscriptions;
@@ -271,7 +289,7 @@ public sealed class SubscriptionService
         var removed = subscriptions.RemoveAll(s => s.HasExpired(now) || !SignInExists(s));
         if (removed > 0)
         {
-            _store.Save(subscriptions);
+            Save(subscriptions);
             _logger.LogInformation("Finly ended {Count} subscriptions whose sign-in is gone or that weren't renewed", removed);
         }
     }

@@ -54,6 +54,7 @@ public sealed class SubscriptionStore
     /// the folder if it is empty. A file that can't be deleted doesn't stop the others from being tried.
     /// </summary>
     /// <param name="folder">The plugin's data folder.</param>
+    /// <exception cref="DirectoryNotFoundException">The folder that holds the data folder is gone, so nothing could be deleted.</exception>
     /// <exception cref="IOException">One file or the folder couldn't be deleted.</exception>
     /// <exception cref="UnauthorizedAccessException">The server may not delete one file or the folder.</exception>
     /// <exception cref="AggregateException">More than one couldn't be deleted: each failure is in it.</exception>
@@ -71,9 +72,16 @@ public sealed class SubscriptionStore
             {
                 File.Delete(file);
             }
-            catch (DirectoryNotFoundException)
+            catch (DirectoryNotFoundException e)
             {
-                // No folder, so no file.
+                // No data folder, so none of its files. Under a plugins folder that is there, nobody ever
+                // registered. With that gone too, the files may only be away: one failure for all three.
+                if (!HoldingFolderIsThere(folder))
+                {
+                    failures.Add(e);
+                }
+
+                break;
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
@@ -116,6 +124,7 @@ public sealed class SubscriptionStore
     /// </summary>
     /// <returns>The subscriptions.</returns>
     /// <exception cref="UnreadableFileException">The file isn't one this plugin can read. It is still in place.</exception>
+    /// <exception cref="DirectoryNotFoundException">The folder that holds the data folder is gone: the file may only be away.</exception>
     /// <exception cref="IOException">The file couldn't be read now.</exception>
     /// <exception cref="UnauthorizedAccessException">The server may not read the file, or search its folder.</exception>
     public IReadOnlyList<Subscription> Load()
@@ -126,13 +135,19 @@ public sealed class SubscriptionStore
         }
 
         // Never ask first whether the file exists: that answers no for a folder that can't be searched, too.
+        var folder = _folder();
         FileStream stream;
         try
         {
-            stream = File.OpenRead(FilePath);
+            stream = File.OpenRead(Path.Combine(folder, FileName));
         }
-        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+        catch (FileNotFoundException)
         {
+            return Array.Empty<Subscription>();
+        }
+        catch (DirectoryNotFoundException) when (HoldingFolderIsThere(folder))
+        {
+            // No data folder yet, under a plugins folder that is there: nobody has registered.
             return Array.Empty<Subscription>();
         }
 
@@ -171,8 +186,12 @@ public sealed class SubscriptionStore
         }
     }
 
-    /// <summary>Replaces the file with these subscriptions, atomically. A retired store writes nothing.</summary>
+    /// <summary>
+    /// Replaces the file with these subscriptions, atomically. A retired store writes nothing. The data folder is
+    /// made if it isn't there, but never the folder that holds it.
+    /// </summary>
     /// <param name="subscriptions">Every subscription.</param>
+    /// <exception cref="DirectoryNotFoundException">The folder that holds the data folder is gone. Nothing is made in its place.</exception>
     public void Save(IEnumerable<Subscription> subscriptions)
     {
         if (IsRetired)
@@ -180,8 +199,15 @@ public sealed class SubscriptionStore
             return;
         }
 
-        var path = FilePath;
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        // A new file made where a disk is away would be hidden when the disk is back, and stay there.
+        var folder = _folder();
+        if (!HoldingFolderIsThere(folder))
+        {
+            throw new DirectoryNotFoundException("The folder that holds the plugin's data folder isn't there.");
+        }
+
+        var path = Path.Combine(folder, FileName);
+        Directory.CreateDirectory(folder);
         var file = new FileModel
         {
             Version = FileVersion,
@@ -218,9 +244,17 @@ public sealed class SubscriptionStore
         // The plugin was uninstalled during this save, possibly after it deleted the file: delete it again.
         if (IsRetired)
         {
-            DeleteIn(Path.GetDirectoryName(path)!);
+            DeleteIn(folder);
         }
     }
+
+    /// <summary>
+    /// Whether the folder that holds the data folder is there: Jellyfin's plugins folder. Jellyfin makes it at every
+    /// start and loads the plugin from it, so when it is gone, the disk it is on is away, and a data folder that
+    /// isn't found says nothing about the file. An error counts as gone: the caller then fails and writes nothing.
+    /// </summary>
+    private static bool HoldingFolderIsThere(string folder) =>
+        Directory.Exists(Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder))));
 
     /// <summary>
     /// Reads the file's rows. The version is judged before them: a later version's rows may be nothing this one knows.

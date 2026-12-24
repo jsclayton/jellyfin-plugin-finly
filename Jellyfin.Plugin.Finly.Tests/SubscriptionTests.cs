@@ -531,12 +531,125 @@ public sealed class SubscriptionTests : IDisposable
                 Assert.Equal("ann-ipad", Assert.Single(_server.Store.Load()).DeviceId);
                 break;
         }
+    }
 
-        static async Task AssertCannotRead(Func<Task> call)
+    private static async Task AssertCannotRead(Func<Task> call)
+    {
+        var e = await Record.ExceptionAsync(call);
+        Assert.True(e is IOException or UnauthorizedAccessException, "expected an I/O error, got " + (e?.GetType().Name ?? "an answer"));
+    }
+
+    private async Task<bool> IsRegistered() =>
+        (await _server.Info()).Json.GetProperty("subscription").GetProperty("registered").GetBoolean();
+
+    [Fact]
+    public async Task PluginsFolderThatIsAwayAtTheFirstReadLosesNoFile()
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.Devices.SignIn(Ann, "ann-ipad", 2, "t2");
+        _server.AsSignIn("t1");
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+        _server.Restart();
+
+        // No data folder, and no plugins folder to hold it: not a server where nobody has registered.
+        var plugins = Path.GetDirectoryName(_server.Folder)!;
+        using (new FolderAway(plugins))
         {
-            var e = await Record.ExceptionAsync(call);
-            Assert.True(e is IOException or UnauthorizedAccessException, "expected an I/O error, got " + (e?.GetType().Name ?? "an answer"));
+            await AssertCannotRead(() => _server.Info());
+            await AssertCannotRead(() => _server.Put(TestServer.Handle(), TestServer.Key(), 1));
+            await AssertCannotRead(() => _server.Delete());
+            await AssertCannotRead(() => Task.Run(() => _server.Subscriptions.Prune()));
+            await AssertCannotRead(() => Task.Run(() => _server.Admin()));
+            Assert.False(Directory.Exists(plugins));
         }
+
+        _server.AsSignIn("t2");
+        Assert.Equal(200, (await _server.Put(TestServer.Handle(8), TestServer.Key(), 1)).Status);
+        Assert.Equal(new[] { "ann-phone", "ann-ipad" }, _server.Store.Load().Select(s => s.DeviceId));
+    }
+
+    [Fact]
+    public async Task SaveWhileThePluginsFolderIsAwayMakesNothingAndLosesNothing()
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.Devices.SignIn(Ann, "ann-ipad", 2, "t2");
+        _server.AsSignIn("t1");
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+        _server.Restart();
+        Assert.True(await IsRegistered());
+
+        // The file is read, then its disk goes: the save fails, and no new file is made where the disk was.
+        var plugins = Path.GetDirectoryName(_server.Folder)!;
+        _server.AsSignIn("t2");
+        using (new FolderAway(plugins))
+        {
+            await AssertCannotRead(() => _server.Put(TestServer.Handle(8), TestServer.Key(), 1));
+            Assert.False(Directory.Exists(plugins));
+        }
+
+        // The app was told the register failed, and the plugin agrees with its file.
+        Assert.False(await IsRegistered());
+        Assert.Equal(200, (await _server.Put(TestServer.Handle(8), TestServer.Key(), 1)).Status);
+        Assert.Equal(new[] { "ann-phone", "ann-ipad" }, _server.Store.Load().Select(s => s.DeviceId));
+    }
+
+    [Fact]
+    public async Task SaveThatFailsLeavesThePluginWithWhatItsFileHolds()
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.Devices.SignIn(Ann, "ann-ipad", 2, "t2");
+        _server.AsSignIn("t1");
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+        var before = _server.FolderContents();
+
+        // A folder where each save writes its new file: every save fails.
+        var blocked = Path.Combine(_server.Store.FilePath + ".new", "inside");
+        Directory.CreateDirectory(blocked);
+
+        // A register that failed isn't a subscription, and a remove that failed still is one.
+        _server.AsSignIn("t2");
+        await AssertCannotRead(() => _server.Put(TestServer.Handle(8), TestServer.Key(), 1));
+        Assert.False(await IsRegistered());
+        _server.AsSignIn("t1");
+        await AssertCannotRead(() => _server.Delete());
+        Assert.True(await IsRegistered());
+        Assert.Equal(1, _server.Subscriptions.Count);
+
+        Directory.Delete(Path.GetDirectoryName(blocked)!, true);
+        Assert.Equal(before, _server.FolderContents());
+
+        // The app asks again, and this time the removal is in the file.
+        Assert.Equal(204, (await _server.Delete()).Status);
+        Assert.Empty(_server.Store.Load());
+    }
+
+    [Fact]
+    public async Task FirstRunWithNoDataFolderRegistersAndMakesOnlyThatFolder()
+    {
+        // A new server: Jellyfin has made its plugins folder, and the plugin's data folder isn't there yet.
+        Directory.Delete(_server.Folder);
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.AsSignIn("t1");
+
+        Assert.False(await IsRegistered());
+        Assert.Equal(200, _server.Admin().Status);
+        Assert.False(Directory.Exists(_server.Folder));
+
+        Assert.Equal(200, (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Status);
+        Assert.Equal("ann-phone", Assert.Single(_server.Store.Load()).DeviceId);
+        Assert.True(await IsRegistered());
+    }
+
+    [Fact]
+    public void DataFolderWhoseOwnFolderIsGoneIsNeitherReadAsEmptyNorMade()
+    {
+        var store = new SubscriptionStore(() => Path.Combine(_server.Folder, "gone", "data"));
+
+        Assert.Throws<DirectoryNotFoundException>(() => store.Load());
+        Assert.Throws<DirectoryNotFoundException>(() => store.Save(Array.Empty<Subscription>()));
+        Assert.Throws<DirectoryNotFoundException>(() => SubscriptionStore.DeleteIn(Path.Combine(_server.Folder, "gone", "data")));
+
+        Assert.Empty(_server.FolderContents());
     }
 
     [Fact]

@@ -65,7 +65,7 @@ package version="": (build version)
     (cd "$stage" && zip -q -r "../../jellyfin-plugin-finly-v${version}.zip" .)
     echo "Package created: jellyfin-plugin-finly-v${version}.zip (unzip into <jellyfin config>/plugins/Finly_${version}.0/)"
 
-# Start Jellyfin in Docker with the packaged plugin, check it loaded, and sign in to its routes as an administrator and a user. Needs `just package` first.
+# Start Jellyfin in Docker with the packaged plugin, check it loaded, sign in to its routes as an administrator and a user, and register once. Needs `just package` first.
 load image:
     scripts/load-check.sh {{ image }}
 

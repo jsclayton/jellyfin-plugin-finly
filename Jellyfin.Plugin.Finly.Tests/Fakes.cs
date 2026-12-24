@@ -416,3 +416,28 @@ internal sealed class ClosedFolder : IDisposable
         }
     }
 }
+
+/// <summary>
+/// A folder that is gone for a while with everything in it, as when its disk isn't mounted. When it comes back,
+/// it covers whatever was made in its place meanwhile.
+/// </summary>
+internal sealed class FolderAway : IDisposable
+{
+    private readonly string _path;
+
+    public FolderAway(string path)
+    {
+        _path = path;
+        Directory.Move(path, path + "-away");
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_path))
+        {
+            Directory.Delete(_path, true);
+        }
+
+        Directory.Move(_path + "-away", _path);
+    }
+}

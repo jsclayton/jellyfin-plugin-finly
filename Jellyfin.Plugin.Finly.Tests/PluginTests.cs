@@ -16,6 +16,9 @@ public sealed class PluginTests : IDisposable
     public PluginTests()
     {
         _plugin = new Plugin(new TestPaths(_root), _xml, _logger);
+
+        // Jellyfin makes its plugins folder at every start, and loads the plugin from it.
+        Directory.CreateDirectory(Path.GetDirectoryName(_plugin.DataFolderPath)!);
     }
 
     public void Dispose()
@@ -192,9 +195,29 @@ public sealed class PluginTests : IDisposable
     [Fact]
     public void UninstallingWithNoDataFolderIsFine()
     {
+        // Nobody ever registered: nothing to delete, and nothing to say.
         _plugin.OnUninstalling();
 
         Assert.False(Directory.Exists(_plugin.DataFolderPath));
+        Assert.Empty(_logger.Entries);
+    }
+
+    [Fact]
+    public void UninstallingWhileThePluginsFolderIsAwayLogsOneError()
+    {
+        // Its disk isn't mounted: the file can't be deleted, and it is there again when the disk is back.
+        new SubscriptionStore(() => _plugin.DataFolderPath).Save(Array.Empty<Subscription>());
+        using (new FolderAway(Path.GetDirectoryName(_plugin.DataFolderPath)!))
+        {
+            _plugin.OnUninstalling();
+        }
+
+        Assert.True(_plugin.IsRetired);
+        var entry = Assert.Single(_logger.Entries);
+        Assert.Equal(LogLevel.Error, entry.Level);
+        Assert.IsType<DirectoryNotFoundException>(entry.Exception);
+        Assert.Equal("Finly couldn't delete its subscriptions file while being uninstalled", entry.Message);
+        Assert.True(File.Exists(Path.Combine(_plugin.DataFolderPath, SubscriptionStore.FileName)));
     }
 
     [Fact]

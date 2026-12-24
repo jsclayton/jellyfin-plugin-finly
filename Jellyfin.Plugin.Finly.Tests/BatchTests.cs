@@ -61,7 +61,7 @@ public sealed class BatchTests : IDisposable
 
         // Nothing is pending, so nothing more is sent.
         Assert.Null(_server.Listener.Burst.EndsAt);
-        Assert.Null(_server.Time.Timer!.DueAt);
+        Assert.Null(_server.Timer.DueAt);
         await _server.Quiet();
         Assert.Single(_server.Sender.Batches);
     }
@@ -179,7 +179,7 @@ public sealed class BatchTests : IDisposable
         await _server.Quiet();
         Assert.Single(_server.Sender.Batches);
         Assert.Equal(firstPush + Pacing.Gap, _server.Batcher.NextSlot);
-        Assert.Equal(firstPush + Pacing.Gap, _server.Time.Timer!.DueAt);
+        Assert.Equal(firstPush + Pacing.Gap, _server.Timer.DueAt);
 
         // Burst 3 ends before the slot, and joins the held titles.
         _server.Advance(TimeSpan.FromMinutes(5));
@@ -312,13 +312,13 @@ public sealed class BatchTests : IDisposable
         var movie = _server.Movie(_server.Movies, "PG");
         var start = _server.Time.Now;
         _server.Add(movie);
-        Assert.Equal(start + Burst.QuietWait, _server.Time.Timer!.DueAt);
+        Assert.Equal(start + Burst.QuietWait, _server.Timer.DueAt);
 
         // Metadata lands at 1:30: the wait restarts. An update to an item outside the burst doesn't count.
         _server.Advance(TimeSpan.FromSeconds(90));
         _server.Library.Update(movie);
         _server.Library.Update(_server.Library.Put(_server.Movie(_server.Movies, "PG", "Old")));
-        Assert.Equal(start + TimeSpan.FromSeconds(90) + Burst.QuietWait, _server.Time.Timer.DueAt);
+        Assert.Equal(start + TimeSpan.FromSeconds(90) + Burst.QuietWait, _server.Timer.DueAt);
 
         _server.Advance(TimeSpan.FromSeconds(60));
         await _server.Tick();
@@ -525,7 +525,7 @@ public sealed class BatchTests : IDisposable
         await _server.Tick();
         Assert.Single(_server.Sender.Batches);
         Assert.Equal(slot, _server.Batcher.NextSlot);
-        Assert.Equal(slot + NewContentListener.AfterFailure, _server.Time.Timer!.DueAt);
+        Assert.Equal(slot + NewContentListener.AfterFailure, _server.Timer.DueAt);
 
         _server.UserFailure = null;
         _server.Time.Now = slot + NewContentListener.AfterFailure;

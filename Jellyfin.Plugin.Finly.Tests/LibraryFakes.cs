@@ -140,9 +140,9 @@ internal sealed class NewsServer : IDisposable
     private int _rows;
 
     /// <summary>Initializes a new instance of the <see cref="NewsServer"/> class.</summary>
-    /// <param name="sender">Makes the sender from the plugin's settings. None means a <see cref="RecordingSender"/>.</param>
+    /// <param name="sender">Makes the sender from the plugin's settings and the server's clock. None means a <see cref="RecordingSender"/>.</param>
     /// <param name="relay">A stand-in relay. None means Finly's relay.</param>
-    public NewsServer(Func<Configuration.FinlySettings, IBatchSender>? sender = null, string relay = Jellyfin.Plugin.Finly.Configuration.FinlySettings.FinlyRelay)
+    public NewsServer(Func<Configuration.FinlySettings, QueueTime, IBatchSender>? sender = null, string relay = Jellyfin.Plugin.Finly.Configuration.FinlySettings.FinlyRelay)
     {
         _server = new TestServer(relay);
         BaseItem.LibraryManager = Library.Manager;
@@ -164,9 +164,10 @@ internal sealed class NewsServer : IDisposable
             _ => throw new NotSupportedException(m.Name),
         });
 
-        Batcher = new Batcher(_server.Subscriptions, Library.Manager, Users, sender?.Invoke(_server.Settings) ?? Sender, _server.Settings, Time, NullLogger<Batcher>.Instance);
+        Batcher = new Batcher(_server.Subscriptions, Library.Manager, Users, sender?.Invoke(_server.Settings, Time) ?? Sender, _server.Settings, Time, BatcherLogger);
         Listener = new NewContentListener(Library.Manager, Batcher, Time, Logger);
         Listener.StartAsync(CancellationToken.None).GetAwaiter().GetResult();
+        Timer = Time.Timers[^1];
 
         Movies = Library.Put(NewLibrary("Movies"));
         Shows = Library.Put(NewLibrary("Shows"));
@@ -189,7 +190,15 @@ internal sealed class NewsServer : IDisposable
 
     public RecordingLogger<NewContentListener> Logger { get; } = new();
 
-    public ManualTime Time => _server.Time;
+    public RecordingLogger<Batcher> BatcherLogger { get; } = new();
+
+    public QueueTime Time => _server.Time;
+
+    /// <summary>Gets the listener's timer. It fires only when a test says so: <see cref="Tick"/>, or <see cref="RunTo"/>.</summary>
+    public QueueTimer Timer { get; }
+
+    /// <summary>Gets or sets whether the relay holds a request it will never answer, so that its timeout may fire.</summary>
+    public Func<bool> Holding { get; set; } = () => false;
 
     public FakeDeviceManager Devices => _server.Devices;
 
@@ -269,6 +278,59 @@ internal sealed class NewsServer : IDisposable
         Advance(Burst.QuietWait);
         return Tick();
     }
+
+    /// <summary>Runs a task to its end, firing each of its waits, however long (<see cref="QueueTime.Run(Task, Func{bool}?)"/>).</summary>
+    public Task Run(Task task) => Time.Run(task, Holding);
+
+    /// <summary>
+    /// Time passes until <paramref name="until"/>, as on a real server: the listener's timer and every wait due by
+    /// then fire in their order, and each run goes on until it ends or reaches a wait that ends later. A request the
+    /// relay holds times out if its time comes.
+    /// </summary>
+    public async Task RunTo(DateTimeOffset until)
+    {
+        var runs = new List<Task>();
+        for (var turns = 0; ; turns++)
+        {
+            if (turns > 30_000)
+            {
+                throw new InvalidOperationException("Time never got there.");
+            }
+
+            bool Blocks(QueueTimer t) => t.IsWait || (t.IsTimeout && Holding());
+            if (Time.Next(t => t == Timer || Blocks(t)) is { } next && next.DueAt <= until)
+            {
+                if (next != Timer)
+                {
+                    Time.FireNext(t => t == next);
+                }
+                else if (Time.Take(next))
+                {
+                    // As the timer's callback does, keeping the run's task.
+                    runs.Add(Listener.TickAsync());
+                }
+
+                continue;
+            }
+
+            runs.RemoveAll(r => r.IsCompleted);
+            if (runs.Count == 0 || Time.Next(Blocks) is not null)
+            {
+                break;
+            }
+
+            // A run is at work on another thread: let it reach its next wait.
+            await Task.Delay(1);
+        }
+
+        if (until > Time.Now)
+        {
+            Time.Now = until;
+        }
+    }
+
+    /// <summary>Time passes: <see cref="RunTo"/>, this long from now.</summary>
+    public Task RunFor(TimeSpan time) => RunTo(Time.Now + time);
 
     /// <summary>The titles each subscription got in the batch, by handle.</summary>
     public static Dictionary<string, Delivery> ByHandle(IReadOnlyList<Delivery> batch) =>

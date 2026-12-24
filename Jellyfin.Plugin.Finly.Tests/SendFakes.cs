@@ -8,8 +8,9 @@ using Org.BouncyCastle.Security;
 namespace Jellyfin.Plugin.Finly.Tests;
 
 /// <summary>
-/// A clock whose timers fire only when the test says, each moving the clock to when it was due. It drives a send's
-/// waits (the gap, <c>retryAfter</c>, the timeout) in no real time, so a test reads the times off this clock.
+/// The tests' clock. The test moves it by hand, and its timers fire only when the test says: a wait
+/// (<c>Task.Delay</c>), a request's timeout or the listener's own timer blocks until then. So a test reads every
+/// time off this clock, and no test waits in real time.
 /// </summary>
 internal sealed class QueueTime : TimeProvider
 {
@@ -36,6 +37,18 @@ internal sealed class QueueTime : TimeProvider
         }
     }
 
+    /// <summary>Gets the timers made and not yet disposed, in the order they were made.</summary>
+    public IReadOnlyList<QueueTimer> Timers
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _timers.ToList();
+            }
+        }
+    }
+
     public override DateTimeOffset GetUtcNow() => Now;
 
     public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
@@ -51,26 +64,59 @@ internal sealed class QueueTime : TimeProvider
     }
 
     /// <summary>
+    /// The clock goes back, as when someone sets it: the time now is earlier, and every timer still has as long to
+    /// run as it had.
+    /// </summary>
+    public void GoBack(TimeSpan by)
+    {
+        lock (_lock)
+        {
+            _now -= by;
+            foreach (var timer in _timers)
+            {
+                timer.DueAt -= by;
+            }
+        }
+    }
+
+    /// <summary>The timer due first among those <paramref name="may"/> allows, or <c>null</c> when none is set.</summary>
+    public QueueTimer? Next(Func<QueueTimer, bool>? may = null)
+    {
+        lock (_lock)
+        {
+            return _timers.Where(t => t.DueAt is not null && (may is null || may(t))).MinBy(t => t.DueAt);
+        }
+    }
+
+    /// <summary>The timer's time comes: the clock moves to it, and the timer is no longer set. False when it wasn't set.</summary>
+    public bool Take(QueueTimer timer)
+    {
+        lock (_lock)
+        {
+            if (timer.DueAt is not { } dueAt)
+            {
+                return false;
+            }
+
+            if (dueAt > _now)
+            {
+                _now = dueAt;
+            }
+
+            timer.DueAt = null;
+            return true;
+        }
+    }
+
+    /// <summary>
     /// Fires the timer due first among those <paramref name="may"/> allows, after moving the clock to it. False when
     /// no such timer is set.
     /// </summary>
     public bool FireNext(Func<QueueTimer, bool>? may = null)
     {
-        QueueTimer? next;
-        lock (_lock)
+        if (Next(may) is not { } next || !Take(next))
         {
-            next = _timers.Where(t => t.DueAt is not null && (may is null || may(t))).MinBy(t => t.DueAt);
-            if (next is null)
-            {
-                return false;
-            }
-
-            if (next.DueAt > _now)
-            {
-                _now = next.DueAt!.Value;
-            }
-
-            next.DueAt = null;
+            return false;
         }
 
         next.Fire();
@@ -78,9 +124,9 @@ internal sealed class QueueTime : TimeProvider
     }
 
     /// <summary>
-    /// Runs a send to its end: fires its waits (the gap, <c>retryAfter</c>) one at a time, and a request's timeout only
-    /// while <paramref name="holding"/> says the relay holds a request it will never answer. A request in flight
-    /// elsewhere is never timed out early.
+    /// Runs a task to its end: fires its waits (the gap, <c>retryAfter</c>) one at a time, however long each is, and
+    /// a request's timeout only while <paramref name="holding"/> says the relay holds a request it will never answer.
+    /// A request in flight elsewhere is never timed out early.
     /// </summary>
     public async Task<T> Run<T>(Task<T> task, Func<bool>? holding = null)
     {
@@ -91,6 +137,22 @@ internal sealed class QueueTime : TimeProvider
     /// <inheritdoc cref="Run{T}(Task{T}, Func{bool}?)"/>
     public async Task Run(Task task, Func<bool>? holding = null)
     {
+        if (!await RunUpTo(task, TimeSpan.MaxValue, holding))
+        {
+            throw new InvalidOperationException("The task never ended.");
+        }
+
+        await task;
+    }
+
+    /// <summary>
+    /// Runs a task until it ends, or until it blocks on a wait longer than <paramref name="longest"/>: shorter waits
+    /// fire, one at a time, and that one doesn't. A request's timeout fires only while <paramref name="holding"/> says
+    /// the relay holds a request it will never answer.
+    /// </summary>
+    /// <returns>True when the task ended, false when it is blocked on a longer wait.</returns>
+    public async Task<bool> RunUpTo(Task task, TimeSpan longest, Func<bool>? holding = null)
+    {
         for (var turns = 0; !task.IsCompleted; turns++)
         {
             if (turns > 30_000)
@@ -98,9 +160,15 @@ internal sealed class QueueTime : TimeProvider
                 throw new InvalidOperationException("The task never ended.");
             }
 
-            if (FireNext(t => !t.IsTimeout) || (holding?.Invoke() == true && FireNext(t => t.IsTimeout)))
+            if (FireNext(t => t.IsWait && t.Length <= longest) || (holding?.Invoke() == true && FireNext(t => t.IsTimeout)))
             {
                 continue;
+            }
+
+            if (Next(t => t.IsWait) is not null)
+            {
+                // It waits for longer than the test lets pass.
+                return false;
             }
 
             // Let work on other threads reach its next wait.
@@ -108,6 +176,7 @@ internal sealed class QueueTime : TimeProvider
         }
 
         await task;
+        return true;
     }
 
     internal void Set(QueueTimer timer, TimeSpan dueTime)
@@ -115,6 +184,7 @@ internal sealed class QueueTime : TimeProvider
         lock (_lock)
         {
             timer.DueAt = dueTime == Timeout.InfiniteTimeSpan ? null : _now + dueTime;
+            timer.Length = dueTime;
         }
     }
 
@@ -142,10 +212,20 @@ internal sealed class QueueTimer : ITimer
         _state = state;
     }
 
+    /// <summary>Gets or sets when it is due, or <c>null</c> when it is stopped or has fired.</summary>
     public DateTimeOffset? DueAt { get; set; }
+
+    /// <summary>Gets or sets how long it was last set for.</summary>
+    public TimeSpan Length { get; set; }
 
     /// <summary>Gets a value indicating whether it is a cancellation's timer: a request's timeout, not a wait.</summary>
     public bool IsTimeout => _state is CancellationTokenSource;
+
+    /// <summary>
+    /// Gets a value indicating whether it is a wait: a <c>Task.Delay</c>, whose timer carries its task. The listener's
+    /// own timer carries nothing, and fires only when a test fires it.
+    /// </summary>
+    public bool IsWait => _state is Task;
 
     public bool Change(TimeSpan dueTime, TimeSpan period)
     {

@@ -15,15 +15,16 @@ public sealed class WhatLeavesTests : IDisposable
 {
     private const string RelayAddress = "https://relay.example/apns";
 
-    private readonly QueueTime _senderTime = new();
-    private readonly FakeRelay _relay;
     private readonly NewsServer _server;
+    private FakeRelay _relay = null!;
     private RelaySender? _sender;
 
     public WhatLeavesTests()
     {
-        _relay = new FakeRelay(_senderTime);
-        _server = new NewsServer(settings => _sender = new RelaySender(settings, _senderTime, NullLogger<RelaySender>.Instance, _relay), RelayAddress);
+        _server = new NewsServer(
+            (settings, time) => _sender = new RelaySender(settings, time, NullLogger<RelaySender>.Instance, _relay = new FakeRelay(time)),
+            RelayAddress);
+        _server.Holding = () => _relay.Holding;
     }
 
     public void Dispose()
@@ -60,9 +61,9 @@ public sealed class WhatLeavesTests : IDisposable
         var firstAdded = _server.Time.Now;
         _server.Add(movie, series, season, episode);
         _server.Advance(Burst.QuietWait);
-        _senderTime.Now = _server.Time.Now;
+        var sealedAt = _server.Time.Now;
 
-        await _senderTime.Run(_server.Tick(), () => _relay.Holding);
+        await _server.Run(_server.Tick());
 
         var request = Assert.Single(_relay.Requests);
 
@@ -110,7 +111,7 @@ public sealed class WhatLeavesTests : IDisposable
             var expected = user == ann
                 ? new[] { new Title(TitleKind.Movie, movie.Id), new Title(TitleKind.Series, series.Id) }
                 : new[] { new Title(TitleKind.Series, series.Id) };
-            Assert.Equal(new PushMessage(expected, false, firstAdded).Encode(_senderTime.Now), message);
+            Assert.Equal(new PushMessage(expected, false, firstAdded).Encode(sealedAt), message);
         }
     }
 
@@ -124,7 +125,7 @@ public sealed class WhatLeavesTests : IDisposable
 
         _server.Add(_server.Movie(_server.Movies, "PG"));
         _server.Advance(Burst.QuietWait);
-        await _senderTime.Run(_server.Tick(), () => _relay.Holding);
+        await _server.Run(_server.Tick());
 
         Assert.Single(_relay.Requests);
         Assert.Equal(new[] { pad.Handle }, _server.Subscriptions.Prune().Select(s => s.Handle));
@@ -141,7 +142,7 @@ public sealed class WhatLeavesTests : IDisposable
 
         _server.Add(movie);
         _server.Advance(Burst.QuietWait);
-        await _senderTime.Run(_server.Tick(), () => _relay.Holding);
+        await _server.Run(_server.Tick());
 
         // Sent, then sent again three times, then held: the relay was busy, not wrong.
         Assert.Equal(1 + RelaySender.MaxResends, _relay.Requests.Count);
@@ -150,8 +151,7 @@ public sealed class WhatLeavesTests : IDisposable
         _relay.Requests.Clear();
         _relay.Answer = r => FakeRelay.Answers(r.Pairs.Select(_ => "accepted"));
         _server.Time.Now = _server.Batcher.NextSlot!.Value;
-        _senderTime.Now = _server.Time.Now;
-        await _senderTime.Run(_server.Tick(), () => _relay.Holding);
+        await _server.Run(_server.Tick());
 
         var (_, blob) = Assert.Single(Assert.Single(_relay.Requests).Pairs);
         Assert.Equal(movie.Id, new Guid(Opener.Open(blob, key.Private).AsSpan(12, 16), bigEndian: true));

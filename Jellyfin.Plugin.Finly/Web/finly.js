@@ -6,7 +6,17 @@ function countText(count) {
 }
 
 function statusText(state) {
+    if (state.laterVersion) {
+        return 'Sending is off. A later version of this plugin wrote the subscriptions file. Update the plugin to send again.';
+    }
+
     return state.sending ? 'Sending is on.' : 'Sending is off.';
+}
+
+function unreadText(state) {
+    return state.unreadKept
+        ? 'Finly couldn\'t read its subscriptions file, so it started a new one. The old one is kept beside it, as subscriptions.json.unread. Finly apps register again by themselves.'
+        : '';
 }
 
 function show(view, state) {
@@ -14,6 +24,7 @@ function show(view, state) {
     view.querySelector('#FinlyEnabled').checked = state.enabled;
     view.querySelector('#FinlyRelay').textContent = state.relay;
     view.querySelector('#FinlyStatus').textContent = statusText(state);
+    view.querySelector('#FinlyUnread').textContent = unreadText(state);
 }
 
 function url() {

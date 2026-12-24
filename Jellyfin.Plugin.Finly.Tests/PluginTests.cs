@@ -69,6 +69,56 @@ public sealed class PluginTests : IDisposable
         Assert.False(Directory.Exists(_plugin.DataFolderPath));
     }
 
+    [Theory]
+    [InlineData(Files.Later, true)]
+    [InlineData(Files.Later, false)]
+    [InlineData(Files.BadRow, true)]
+    [InlineData(Files.BadRow, false)]
+    public async Task UninstallingRemovesAFileThatCannotBeReadAndNothingBringsItBack(string content, bool readFirst)
+    {
+        using var server = new TestServer();
+        var ann = Guid.Parse("a0000000-0000-0000-0000-000000000001");
+        server.Devices.SignIn(ann, "ann-phone", 1, "t1");
+        server.AsSignIn("t1");
+        File.WriteAllText(server.UnreadPath, Files.NotJson);
+        File.WriteAllText(server.Store.FilePath + ".new", "{ half a fi");
+        server.RestartWithFile(content);
+        if (readFirst)
+        {
+            await server.Info();
+        }
+
+        server.Plugin.OnUninstalling();
+        Assert.False(Directory.Exists(server.Folder));
+
+        Assert.False((await server.Info()).Json.GetProperty("enabled").GetBoolean());
+        Assert.Equal("disabled", (await server.Put(TestServer.Handle(), TestServer.Key(), 1)).Error);
+        Assert.Equal(204, (await server.Delete()).Status);
+        Assert.Empty(server.Subscriptions.Prune());
+        Assert.Equal(200, server.Admin().Status);
+        Assert.False(Directory.Exists(server.Folder));
+    }
+
+    [Fact]
+    public async Task NothingIsRenamedAfterAnUninstallThatCouldNotDeleteTheFile()
+    {
+        // The plugin is uninstalled, but its file is there again, as when the delete failed.
+        using var server = new TestServer();
+        server.Plugin.OnUninstalling();
+        Directory.CreateDirectory(server.Folder);
+        server.RestartWithFile(Files.BadRow);
+        var before = server.FolderContents();
+
+        server.AsSignIn("t1");
+        server.Devices.SignIn(Guid.NewGuid(), "phone", 1, "t1");
+        await server.Info();
+        await server.Put(TestServer.Handle(), TestServer.Key(), 1);
+        await server.Delete();
+        server.Subscriptions.Prune();
+
+        Assert.Equal(before, server.FolderContents());
+    }
+
     [Fact]
     public void UninstallingCarriesOnWhenTheFileCannotBeDeleted()
     {

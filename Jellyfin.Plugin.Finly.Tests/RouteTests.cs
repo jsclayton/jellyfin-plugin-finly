@@ -404,4 +404,47 @@ public sealed class RouteTests : IDisposable
 
         Assert.Equal("""{"registered":false}""", (await _server.Info()).Json.GetProperty("subscription").GetRawText());
     }
+
+    [Fact]
+    public async Task WithAFileFromALaterVersionEachRouteAnswersAsWhenSendingIsOff()
+    {
+        _server.AsSignIn("ann-phone-token");
+        _server.RestartWithFile(Files.Later);
+
+        // The first call, whichever it is, finds the file: here a register.
+        var put = await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+        Assert.Equal(503, put.Status);
+        Assert.Equal("""{"error":"disabled"}""", put.Json.GetRawText());
+        Assert.Equal(Files.Later, File.ReadAllText(_server.Store.FilePath));
+
+        var info = await _server.Info();
+        Assert.Equal(200, info.Status);
+        Assert.False(info.Json.GetProperty("enabled").GetBoolean());
+        Assert.Equal("""{"registered":false}""", info.Json.GetProperty("subscription").GetRawText());
+
+        var remove = await _server.Delete();
+        Assert.Equal(503, remove.Status);
+        Assert.Equal("""{"error":"disabled"}""", remove.Json.GetRawText());
+
+        // The same as the first call after a start, whatever the switch says.
+        _server.Restart();
+        Assert.Equal(503, (await _server.Delete()).Status);
+        _server.Configuration.Enabled = false;
+        _server.Restart();
+        Assert.Equal(503, (await _server.Delete()).Status);
+        _server.Restart();
+        Assert.False((await _server.Info()).Json.GetProperty("enabled").GetBoolean());
+    }
+
+    [Fact]
+    public async Task RemoveStillWorksWhileTheSwitchIsOff()
+    {
+        _server.AsSignIn("ann-phone-token");
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+        _server.Configuration.Enabled = false;
+
+        Assert.Equal(204, (await _server.Delete()).Status);
+
+        Assert.Empty(_server.Store.Load());
+    }
 }

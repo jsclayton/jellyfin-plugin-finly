@@ -828,4 +828,25 @@ public sealed class BatchTests : IDisposable
         Assert.Equal(5, batch.Count);
         Assert.All(batch, d => Assert.Equal(new[] { movie.Id }, d.Message.Titles.Select(t => t.Id)));
     }
+
+    [Fact]
+    public async Task WithAFileFromALaterVersionABurstSendsNothingAndTouchesNothing()
+    {
+        var ann = _server.Person("ann");
+        _server.Devices.SignIn(ann.Id, "ann-phone", 1, "t1");
+        _server.Server.RestartWithFile(Files.Later);
+        var before = _server.Server.FolderContents();
+        Assert.True(_server.Configuration.Enabled);
+        Assert.False(_server.Settings.Enabled);
+
+        _server.Add(_server.Movie(_server.Movies, "PG", "One"), _server.Movie(_server.Movies, "PG", "Two"));
+        await _server.Quiet();
+
+        Assert.Empty(_server.Sender.Batches);
+        Assert.Null(_server.Batcher.NextSlot);
+        Assert.Equal(before, _server.Server.FolderContents());
+
+        // Sending is off, so the burst is dropped where the batcher asks, before any item is read.
+        Assert.Empty(_server.BatcherLogger.Entries);
+    }
 }

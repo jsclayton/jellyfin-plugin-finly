@@ -227,14 +227,233 @@ public sealed class SubscriptionTests : IDisposable
         Assert.True(File.Exists(Path.Combine(folder, SubscriptionStore.FileName)));
     }
 
-    [Fact]
-    public void UnreadableFileStartsEmptyWithoutThrowing()
+    /// <summary>Every file this version refuses, but one from a later version.</summary>
+    public static TheoryData<string> UnreadableFiles() => new()
     {
-        File.WriteAllText(_server.Store.FilePath, "{ not json");
+        Files.BadRow,
+        Files.NotJson,
+        string.Empty,
+        "null",
+        "[]",
+        """{"subscriptions":[]}""",
+        """{"version":0,"subscriptions":[]}""",
+        """{"version":-2,"subscriptions":[]}""",
+        """{"version":"2","subscriptions":[]}""",
+        """{"version":null,"subscriptions":[]}""",
+        """{"version":1}""",
+        """{"version":1,"subscriptions":null}""",
+        """{"version":1,"subscriptions":[null]}""",
+        """{"version":1,"subscriptions":[{"userId":7}]}""",
+
+        // Cut short, a later version's file is only a damaged one.
+        """{"version":2,"subscriptions":[""",
+    };
+
+    [Theory]
+    [MemberData(nameof(UnreadableFiles))]
+    public async Task UnreadableFileIsKeptBesideTheNewOne(string content)
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.AsSignIn("t1");
+        _server.RestartWithFile(content);
+
+        Assert.Equal(200, (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Status);
+
+        Assert.Equal(content, File.ReadAllText(_server.UnreadPath));
+        Assert.Equal("ann-phone", Assert.Single(_server.Store.Load()).DeviceId);
+        Assert.Equal(2, _server.FolderContents().Count);
+
+        // It is an ordinary server from then on.
+        _server.Restart();
+        Assert.Equal(1, _server.Subscriptions.Count);
+        Assert.Equal(content, File.ReadAllText(_server.UnreadPath));
+    }
+
+    [Fact]
+    public void UnreadableFileWithBytesThatAreNoTextIsKeptToo()
+    {
+        // Invalid UTF-8 inside a string: the damage a disk does.
+        var bytes = "{\"version\":1,\"subscriptions\":[{\"deviceId\":\"\u0001\"}]}"u8.ToArray();
+        bytes[Array.IndexOf(bytes, (byte)1)] = 0xFF;
+        File.WriteAllBytes(_server.Store.FilePath, bytes);
         _server.Restart();
 
         Assert.Equal(0, _server.Subscriptions.Count);
-        Assert.Throws<InvalidDataException>(() => _server.Store.Load());
+        Assert.Equal(bytes, File.ReadAllBytes(_server.UnreadPath));
+    }
+
+    [Fact]
+    public void UnreadableFileIsMovedAsideWhenItIsReadWithItsMode()
+    {
+        File.WriteAllText(_server.Store.FilePath, Files.BadRow);
+        var mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead;
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(_server.Store.FilePath, mode);
+        }
+
+        _server.Restart();
+
+        // Only a read, no change: the file is out of the way before anything could be written.
+        Assert.Equal(0, _server.Subscriptions.Count);
+
+        Assert.False(File.Exists(_server.Store.FilePath));
+        Assert.Equal(Files.BadRow, File.ReadAllText(_server.UnreadPath));
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(mode, File.GetUnixFileMode(_server.UnreadPath));
+        }
+    }
+
+    [Fact]
+    public void AskingWhetherAnUnreadableFileIsKeptReadsTheFileFirst()
+    {
+        _server.RestartWithFile(Files.BadRow);
+
+        Assert.True(_server.Subscriptions.HasUnreadFile);
+    }
+
+    [Fact]
+    public void RetiredStoreMovesNothingAside()
+    {
+        File.WriteAllText(_server.Store.FilePath, Files.BadRow);
+        var before = _server.FolderContents();
+
+        new SubscriptionStore(() => _server.Folder, () => true).MoveAside();
+
+        Assert.Equal(before, _server.FolderContents());
+    }
+
+    [Fact]
+    public async Task OnlyTheNewestUnreadableFileIsKept()
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.AsSignIn("t1");
+        _server.RestartWithFile(Files.BadRow);
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+
+        _server.RestartWithFile(Files.NotJson);
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+
+        Assert.Equal(Files.NotJson, File.ReadAllText(_server.UnreadPath));
+        Assert.Equal("ann-phone", Assert.Single(_server.Store.Load()).DeviceId);
+        Assert.Equal(2, _server.FolderContents().Count);
+    }
+
+    [Fact]
+    public async Task NothingIsWrittenOverAnUnreadableFileThatCannotBeMoved()
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.AsSignIn("t1");
+
+        // A folder in the way: the rename fails.
+        Directory.CreateDirectory(Path.Combine(_server.UnreadPath, "inside"));
+        _server.RestartWithFile(Files.BadRow);
+        var before = _server.FolderContents();
+
+        await AssertCannotMove(() => _server.Info());
+        await AssertCannotMove(() => _server.Put(TestServer.Handle(), TestServer.Key(), 1));
+        await AssertCannotMove(() => _server.Delete());
+        await AssertCannotMove(() => Task.Run(() => _server.Subscriptions.Prune()));
+        Assert.Equal(before, _server.FolderContents());
+
+        // The next call that can move it goes on.
+        Directory.Delete(_server.UnreadPath, true);
+        Assert.Equal(200, (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Status);
+        Assert.Equal(Files.BadRow, File.ReadAllText(_server.UnreadPath));
+        Assert.Equal("ann-phone", Assert.Single(_server.Store.Load()).DeviceId);
+
+        static async Task AssertCannotMove(Func<Task> call)
+        {
+            var e = await Record.ExceptionAsync(call);
+            Assert.True(e is IOException or UnauthorizedAccessException, "expected an I/O error, got " + e);
+        }
+    }
+
+    [Theory]
+    [InlineData(Files.Later)]
+    [InlineData("""{"version":2,"subscriptions":[]}""")]
+    [InlineData("""{"subscriptions":[],"version":2.5}""")]
+    [InlineData("""{"version":99999999999999999999}""")]
+    public async Task FileFromALaterVersionIsNeverTouched(string content)
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.AsSignIn("t1");
+        _server.RestartWithFile(content);
+
+        // Also what a crash and an earlier unreadable file left there.
+        File.WriteAllText(_server.Store.FilePath + ".new", "{ half a fi");
+        File.WriteAllText(_server.UnreadPath, Files.NotJson);
+        var before = _server.FolderContents();
+
+        for (var start = 0; start < 2; start++)
+        {
+            var put = await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+            Assert.Equal(503, put.Status);
+            Assert.Equal("disabled", put.Error);
+            Assert.False((await _server.Info()).Json.GetProperty("enabled").GetBoolean());
+            Assert.Equal(503, (await _server.Delete()).Status);
+            Assert.Equal(200, (await _server.Admin(true)).Status);
+
+            // Calls that reach the service some other way.
+            Assert.Null(_server.Subscriptions.Register(new SignIn(Ann, "ann-phone", 1), "handle", TestServer.Key(), 1));
+            _server.Subscriptions.Delete(new Subscription(Ann, "ann-phone", 1, "handle", TestServer.Key(), 1, _server.Time.Now, _server.Time.Now));
+
+            // The daily sweep, and a user deleted: their device rows go.
+            using var sweeper = new SubscriptionSweeper(() => _server.Subscriptions.Prune(), new ThrowingLogger());
+            sweeper.Tick();
+            _server.Devices.Rows.Clear();
+            sweeper.Tick();
+            _server.Time.Now = _server.Time.Now.AddDays(61);
+            Assert.Empty(_server.Subscriptions.Prune());
+            Assert.Equal(0, _server.Subscriptions.Count);
+
+            Assert.Equal(before, _server.FolderContents());
+            _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+            _server.Restart();
+        }
+    }
+
+    [Fact]
+    public async Task FileFromALaterVersionHoldsUntilTheServerRestarts()
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.AsSignIn("t1");
+        _server.RestartWithFile(Files.Later);
+        Assert.Equal(503, (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Status);
+
+        // The file goes while the server runs: nothing changes until a restart.
+        File.Delete(_server.Store.FilePath);
+        Assert.Equal("disabled", (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Error);
+        Assert.False((await _server.Info()).Json.GetProperty("enabled").GetBoolean());
+        Assert.Empty(_server.FolderContents());
+
+        _server.Restart();
+        Assert.Equal(200, (await _server.Put(TestServer.Handle(), TestServer.Key(), 1)).Status);
+    }
+
+    [Theory]
+    [InlineData(Files.Later)]
+    [InlineData(Files.BadRow)]
+    [InlineData(Files.NotJson)]
+    public async Task OneLineIsLoggedForAFileThatCannotBeReadWithTheKindOnly(string content)
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.AsSignIn("t1");
+        _server.RestartWithFile(content);
+
+        await _server.Info();
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+        _server.Subscriptions.Prune();
+        _server.Admin();
+
+        var (level, message, exception) = Assert.Single(_server.SubscriptionsLogger.Entries);
+        Assert.Equal(LogLevel.Warning, level);
+        Assert.Null(exception);
+        Assert.DoesNotContain("secret", message, StringComparison.Ordinal);
+        Assert.DoesNotContain(_server.Folder, message, StringComparison.Ordinal);
+        Assert.DoesNotContain("BytePosition", message, StringComparison.Ordinal);
+        Assert.Equal(content == Files.Later, message.Contains("later version", StringComparison.Ordinal));
     }
 
     [Fact]

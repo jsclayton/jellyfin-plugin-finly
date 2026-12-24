@@ -17,7 +17,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         // Jellyfin creates the plugin after it registers services, so its folder and settings are read when
         // first used, not here.
         serviceCollection.AddSingleton(NewStore(() => Plugin.Current));
-        serviceCollection.AddSingleton(NewSettings(() => Plugin.Current));
+        serviceCollection.AddSingleton(services =>
+            NewSettings(() => Plugin.Current, () => services.GetRequiredService<SubscriptionService>().IsLaterVersion));
         serviceCollection.TryAddSingleton(TimeProvider.System);
         serviceCollection.AddSingleton<SubscriptionService>();
         serviceCollection.AddHostedService<SubscriptionSweeper>();
@@ -33,10 +34,14 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
     internal static SubscriptionStore NewStore(Func<Plugin> plugin) =>
         new(() => plugin().DataFolderPath, () => plugin().IsRetired);
 
-    /// <summary>The plugin's settings, saved as Jellyfin saves them. Sending is off once the plugin is uninstalled.</summary>
+    /// <summary>
+    /// The plugin's settings, saved as Jellyfin saves them. Sending is off once the plugin is uninstalled, and while
+    /// the subscriptions file is a later version's.
+    /// </summary>
     /// <param name="plugin">Finds the plugin, when the settings are first read.</param>
+    /// <param name="isLaterVersion">Whether a later version of the plugin wrote the subscriptions file.</param>
     /// <param name="relay">A stand-in relay, for tests. None means Finly's relay.</param>
     /// <returns>The settings.</returns>
-    internal static FinlySettings NewSettings(Func<Plugin> plugin, string relay = FinlySettings.FinlyRelay) =>
-        new(relay, () => plugin().Configuration, () => plugin().IsRetired, c => plugin().UpdateConfiguration(c));
+    internal static FinlySettings NewSettings(Func<Plugin> plugin, Func<bool> isLaterVersion, string relay = FinlySettings.FinlyRelay) =>
+        new(relay, () => plugin().Configuration, () => plugin().IsRetired, c => plugin().UpdateConfiguration(c), isLaterVersion);
 }

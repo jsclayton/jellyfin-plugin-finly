@@ -111,7 +111,7 @@ internal sealed class TestServer : IDisposable
         Folder = Plugin.DataFolderPath;
         Directory.CreateDirectory(Folder);
         Store = PluginServiceRegistrator.NewStore(() => Plugin);
-        Settings = PluginServiceRegistrator.NewSettings(() => Plugin, relay);
+        Settings = PluginServiceRegistrator.NewSettings(() => Plugin, () => Subscriptions!.IsLaterVersion, relay);
         Subscriptions = NewService();
     }
 
@@ -136,8 +136,36 @@ internal sealed class TestServer : IDisposable
 
     public SubscriptionService Subscriptions { get; private set; }
 
+    /// <summary>What the plugin logged about its subscriptions, across restarts.</summary>
+    public RecordingLogger<SubscriptionService> SubscriptionsLogger { get; } = new();
+
+    /// <summary>Gets where a subscriptions file the plugin couldn't read is kept.</summary>
+    public string UnreadPath => Path.Combine(Folder, "subscriptions.json.unread");
+
     /// <summary>Starts the service again from the file, as a server restart does.</summary>
     public void Restart() => Subscriptions = NewService();
+
+    /// <summary>The server starts with this subscriptions file.</summary>
+    public void RestartWithFile(string content)
+    {
+        File.WriteAllText(Store.FilePath, content);
+        Restart();
+    }
+
+    /// <summary>
+    /// Everything in the plugin's data folder: each entry's name, its last write, its mode and its bytes.
+    /// </summary>
+    public IReadOnlyList<string> FolderContents() =>
+        Directory.EnumerateFileSystemEntries(Folder)
+            .Order(StringComparer.Ordinal)
+            .Select(path => string.Join(
+                ' ',
+                Path.GetFileName(path),
+                File.GetLastWriteTimeUtc(path).Ticks,
+                File.GetAttributes(path),
+                OperatingSystem.IsWindows() ? string.Empty : File.GetUnixFileMode(path),
+                File.Exists(path) ? Convert.ToHexString(File.ReadAllBytes(path)) : "folder"))
+            .ToList();
 
     /// <summary>Makes the next request carry this token, as a person's sign-in.</summary>
     public void AsSignIn(string token, string? headerDeviceId = null)
@@ -200,7 +228,7 @@ internal sealed class TestServer : IDisposable
     public static byte[] Key(byte fill = 9) => Enumerable.Repeat(fill, 32).ToArray();
 
     private SubscriptionService NewService() =>
-        new(Store, Devices, Time, NullLogger<SubscriptionService>.Instance);
+        new(Store, Devices, Time, SubscriptionsLogger);
 
     private static DefaultHttpContext NewRequest(string? body)
     {
@@ -225,6 +253,22 @@ internal sealed class TestServer : IDisposable
         {
             ControllerContext = new ControllerContext { HttpContext = NewRequest(body) },
         };
+}
+
+/// <summary>Subscriptions files that this version of the plugin can't read.</summary>
+internal static class Files
+{
+    /// <summary>A file from a later version, whose rows today's reader can't parse.</summary>
+    public const string Later = """{"version":2,"subscriptions":{"ann":[{"userId":7,"handles":["secret-handle"]}]},"more":true}""";
+
+    /// <summary>A file whose second row has no handle.</summary>
+    public const string BadRow = """
+        {"version":1,"subscriptions":[
+        {"userId":"a0000000-0000-0000-0000-000000000001","deviceId":"ann-old","deviceRowId":1,"handle":"secret-handle","publicKey":"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk","blobVersion":1,"created":"2026-12-01T00:00:00+00:00","renewed":"2026-12-01T00:00:00+00:00"},
+        {"userId":"a0000000-0000-0000-0000-000000000001","deviceId":"ann-older","deviceRowId":2}]}
+        """;
+
+    public const string NotJson = "{ not json, but a secret-handle";
 }
 
 /// <summary>A route's answer: its status and, when it has one, its JSON body.</summary>

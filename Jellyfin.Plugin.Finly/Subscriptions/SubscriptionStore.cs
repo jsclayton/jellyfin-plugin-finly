@@ -6,6 +6,7 @@ namespace Jellyfin.Plugin.Finly.Subscriptions;
 /// <summary>
 /// The plugin's subscriptions file, in its data folder. Every save writes a new file and moves it
 /// over the old one, so a crash leaves either the old file or the new one. Its contents are never logged.
+/// A file the plugin can't read is moved aside, never written over; one from a later version is left alone.
 /// Once the plugin is uninstalled, the store is retired: it reads no subscriptions and writes none.
 /// </summary>
 /// <remarks>
@@ -16,6 +17,9 @@ public sealed class SubscriptionStore
 {
     /// <summary>The file's name in the plugin's data folder.</summary>
     public const string FileName = "subscriptions.json";
+
+    /// <summary>What a file the plugin couldn't read is called once it is moved aside. Only the newest is kept.</summary>
+    public const string UnreadFileName = FileName + ".unread";
 
     private const int FileVersion = 1;
 
@@ -39,7 +43,14 @@ public sealed class SubscriptionStore
     /// <summary>Gets a value indicating whether the plugin has been uninstalled, so nothing is read or written.</summary>
     public bool IsRetired => _isRetired();
 
-    /// <summary>Deletes the subscriptions file in a data folder, if there is one.</summary>
+    /// <summary>Gets a value indicating whether a file the plugin couldn't read is kept beside the subscriptions file now.</summary>
+    public bool HasUnreadFile => File.Exists(UnreadFilePath);
+
+    private string UnreadFilePath => Path.Combine(_folder(), UnreadFileName);
+
+    /// <summary>
+    /// Deletes the subscriptions file in a data folder, whichever version wrote it, and what is kept beside it.
+    /// </summary>
     /// <param name="folder">The plugin's data folder.</param>
     public static void DeleteIn(string folder)
     {
@@ -51,6 +62,9 @@ public sealed class SubscriptionStore
         var path = Path.Combine(folder, FileName);
         File.Delete(path);
         File.Delete(path + ".new");
+
+        // After the file itself: a file moved aside meanwhile is deleted here, and none can be moved after.
+        File.Delete(Path.Combine(folder, UnreadFileName));
         if (!Directory.EnumerateFileSystemEntries(folder).Any())
         {
             Directory.Delete(folder);
@@ -59,7 +73,7 @@ public sealed class SubscriptionStore
 
     /// <summary>Reads the file. A missing file, or a retired store, is no subscriptions.</summary>
     /// <returns>The subscriptions.</returns>
-    /// <exception cref="InvalidDataException">The file isn't one this plugin can read.</exception>
+    /// <exception cref="UnreadableFileException">The file isn't one this plugin can read. It is still in place.</exception>
     /// <exception cref="IOException">The file couldn't be read now.</exception>
     /// <exception cref="UnauthorizedAccessException">The server may not read the file.</exception>
     public IReadOnlyList<Subscription> Load()
@@ -75,36 +89,34 @@ public sealed class SubscriptionStore
             return Array.Empty<Subscription>();
         }
 
-        FileModel? file;
-        try
+        var rows = ReadRows(path);
+        var subscriptions = new List<Subscription>(rows.Count);
+        foreach (var row in rows)
         {
-            using var stream = File.OpenRead(path);
-            file = JsonSerializer.Deserialize<FileModel>(stream, Options);
-        }
-        catch (JsonException e)
-        {
-            // The exception's message can quote the file; keep only its kind.
-            throw new InvalidDataException("The subscriptions file isn't valid JSON (" + e.GetType().Name + ").");
-        }
-
-        if (file?.Version != FileVersion || file.Subscriptions is null)
-        {
-            throw new InvalidDataException("The subscriptions file has a version this plugin doesn't read.");
-        }
-
-        var subscriptions = new List<Subscription>(file.Subscriptions.Count);
-        foreach (var row in file.Subscriptions)
-        {
-            if (row.DeviceId is null || row.Handle is null || row.PublicKey is null
+            if (row?.DeviceId is null || row.Handle is null || row.PublicKey is null
                 || !Base64Url.TryDecode(row.PublicKey, out var key))
             {
-                throw new InvalidDataException("The subscriptions file has a row this plugin doesn't read.");
+                throw new UnreadableFileException(UnreadableKind.BadRows);
             }
 
             subscriptions.Add(new Subscription(row.UserId, row.DeviceId, row.DeviceRowId, row.Handle, key, row.BlobVersion, row.Created, row.Renewed));
         }
 
         return subscriptions;
+    }
+
+    /// <summary>
+    /// Moves a file the plugin can't read aside, to <see cref="UnreadFileName"/>, over an earlier one. A retired
+    /// store moves nothing.
+    /// </summary>
+    /// <exception cref="IOException">The file couldn't be moved. It is still in place.</exception>
+    /// <exception cref="UnauthorizedAccessException">The server may not move the file. It is still in place.</exception>
+    public void MoveAside()
+    {
+        if (!IsRetired)
+        {
+            File.Move(FilePath, UnreadFilePath, overwrite: true);
+        }
     }
 
     /// <summary>Replaces the file with these subscriptions, atomically. A retired store writes nothing.</summary>
@@ -121,7 +133,7 @@ public sealed class SubscriptionStore
         var file = new FileModel
         {
             Version = FileVersion,
-            Subscriptions = subscriptions.Select(s => new RowModel
+            Subscriptions = subscriptions.Select(RowModel? (s) => new RowModel
             {
                 UserId = s.UserId,
                 DeviceId = s.DeviceId,
@@ -158,13 +170,55 @@ public sealed class SubscriptionStore
         }
     }
 
+    /// <summary>
+    /// Reads the file's rows. The version is judged before them: a later version's rows may be nothing this one knows.
+    /// </summary>
+    private static List<RowModel?> ReadRows(string path)
+    {
+        // An exception from the parser can quote the file, so only its kind is kept.
+        JsonDocument json;
+        try
+        {
+            using var stream = File.OpenRead(path);
+            json = JsonDocument.Parse(stream);
+        }
+        catch (JsonException)
+        {
+            throw new UnreadableFileException(UnreadableKind.NotJson);
+        }
+
+        using (json)
+        {
+            var root = json.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("version", out var version) || version.ValueKind != JsonValueKind.Number)
+            {
+                throw new UnreadableFileException(UnreadableKind.NoKnownVersion);
+            }
+
+            if (!version.TryGetInt32(out var number) || number != FileVersion)
+            {
+                throw new UnreadableFileException(version.GetDouble() > FileVersion ? UnreadableKind.LaterVersion : UnreadableKind.NoKnownVersion);
+            }
+
+            try
+            {
+                return root.Deserialize<FileModel>(Options)?.Subscriptions ?? throw new UnreadableFileException(UnreadableKind.BadRows);
+            }
+            catch (JsonException)
+            {
+                throw new UnreadableFileException(UnreadableKind.BadRows);
+            }
+        }
+    }
+
     private sealed class FileModel
     {
         [JsonPropertyName("version")]
         public int Version { get; set; }
 
         [JsonPropertyName("subscriptions")]
-        public List<RowModel>? Subscriptions { get; set; }
+        public List<RowModel?>? Subscriptions { get; set; }
     }
 
     private sealed class RowModel

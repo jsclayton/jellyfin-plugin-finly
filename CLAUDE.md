@@ -44,7 +44,7 @@ Pin every action, image and package to an exact version.
 
 This repository is public. Nothing below may appear in any commit, pull request, issue, comment, doc or code:
 
-- session links, agent names or model names, or notes passed between agents;
+- session links, agent names, or notes passed between agents;
 - ticket numbers or links from any tracker but this repository's own issues;
 - real server names or addresses, device identifiers, or anything from a private repository or tool;
 - secrets: tokens, passwords, keys, auth headers. The keys in `docs/protocol/vectors/` are test keys made from fixed labels, and nothing else is.

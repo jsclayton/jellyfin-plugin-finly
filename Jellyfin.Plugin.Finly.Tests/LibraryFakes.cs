@@ -216,6 +216,9 @@ internal sealed class NewsServer : IDisposable
     /// <summary>Gets the subscriptions file.</summary>
     public SubscriptionStore Store => _server.Store;
 
+    /// <summary>Gets the server under the library: its files and its routes.</summary>
+    public TestServer Server => _server;
+
     /// <summary>The dashboard page's state, as an admin reads it.</summary>
     public Answer Admin() => _server.Admin();
 

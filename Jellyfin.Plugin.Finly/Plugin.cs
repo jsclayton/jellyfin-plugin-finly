@@ -74,7 +74,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     };
 
     /// <summary>
-    /// Retires the plugin and deletes the subscriptions file: removing the plugin removes its data
+    /// Retires the plugin and deletes the subscriptions file, and what is kept beside it: removing the plugin removes its data
     /// (PROTOCOL.md § 12.1). Never throws, so a file it can't delete doesn't stop the uninstall.
     /// </summary>
     /// <remarks>

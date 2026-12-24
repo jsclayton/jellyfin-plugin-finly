@@ -98,7 +98,7 @@ public sealed class Batcher
 
     /// <summary>
     /// A burst ended: read each item again, work out who may see it, add the titles to each subscription's pending
-    /// titles, and send every subscription whose pacing allows it (PROTOCOL.md § 12.4).
+    /// titles, and send every subscription that isn't held (PROTOCOL.md § 12.4 and § 12.5).
     /// </summary>
     /// <param name="items">The burst's items, in the order they were first added.</param>
     /// <param name="cancellationToken">Stops the run when the server stops.</param>

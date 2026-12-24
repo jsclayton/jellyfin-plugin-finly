@@ -123,9 +123,8 @@ public sealed class Parking
         public DateTimeOffset LastTry { get; set; }
 
         /// <summary>
-        /// Moves a time recorded after <paramref name="now"/> to <paramref name="now"/>. Kept where it was, the first
-        /// strike would count as a day old a day late, and a parked subscription's next try would be as far off as
-        /// the clock went back.
+        /// Moves a time recorded after <paramref name="now"/> to <paramref name="now"/>. Kept where it was, a
+        /// subscription would be parked, or a parked one tried, as much later as the clock went back.
         /// </summary>
         public void ClampToNow(DateTimeOffset now)
         {

@@ -238,27 +238,50 @@ At the add, an item's rating and tags aren't read yet: an R movie looks visible 
    3. Find the user. Skip a disabled user (`User.HasPermission(PermissionKind.IsDisabled)`): a lockout disables a user without ending their sign-ins.
    4. **Visibility:** keep the items for which `item.IsVisibleStandalone(user)` is true. That one call covers library access, the parental rating (the item's and its parents'), and blocked and allowed tags, on Jellyfin 10.11 and 12.
    5. Turn the kept items into titles (an episode or season becomes its series), and add them to the subscription's pending titles.
-3. Send each subscription whose pending titles aren't empty and whose pacing allows it (§ 12.5).
+3. Send each subscription whose pending titles aren't empty and that isn't held (§ 12.5).
 
 ### 12.5 Pacing
 
-A subscription gets **at most 2 pushes in any 60 minutes, at least 20 minutes apart.** Apple's guidance for background pushes is "no more than two or three per hour". A subscription that is held keeps its pending titles, and later bursts add to them, until its next slot. At that slot the device row is checked again.
+A subscription gets **at most 2 pushes in any 60 minutes, at least 20 minutes apart.** Apple's guidance for background pushes is "no more than two or three per hour". Only a push the relay accepted counts.
+
+**A subscription is held** while any of these is true, and sent at the first moment none is:
+
+- its pacing slot hasn't come;
+- the relay asked for it again, and that wait isn't over (§ 12.6);
+- it is parked, and its daily try hasn't come.
+
+A subscription that is held keeps its pending titles, and later bursts add to them. When its time comes, § 12.4's checks run again (sending is on, the device row is there, the user isn't disabled), and its message is built then, from the titles pending then.
+
+**Parking.** A **strike** is an `again` for a pair in a request where the relay gave at least one other pair a real answer (`accepted`, `gone` or `refused`): the relay works, and the trouble is that pair's own. A pair alone in its request is no strike, and neither is a request with no usable answer (§ 12.6, step 5): they add none and clear none.
+
+- A subscription is **parked** when a strike comes 24 hours or more after its first strike, with no real answer in between.
+- A parked subscription is tried once every 24 hours: one send, and no re-send.
+- It keeps its pending titles, and it is a subscription like any other: it is counted, and it ends only as § 12.2 says, never for being parked.
+- Any real answer clears the strikes and ends the parking.
+- Strikes and parking are kept in memory, for the handle. A restart forgets them, and a register that brings a new handle starts clean.
+
+**The clock.** These waits are read off the server's clock. A time the plugin recorded that is later than now (the clock went back) counts as now from then on. So a clock change parks nobody early, and holds a subscription for at most the wait it was in: an hour of pacing, or a day of parking.
 
 ### 12.6 Sending a batch
 
 1. For each subscription to send: build its message (§ 10) from its pending titles, in the order they were first added. `firstAddedAt` is the earliest add among them, `sealedAt` is now. Seal it (§ 9) to the subscription's key.
-2. Put the pairs in requests of up to 100 pairs and at most 512 KB of body, and send the requests **one at a time**, to Finly's relay only (§ 11.1). Pairs waiting to be sent again go first in the next request, in their order. The plugin never posts to an address a client supplied, and never follows a redirect. Timeout: 60 seconds.
-3. **Pace the requests:** start each at least 1 second after the previous one ended, and wait at least 1 second where `retryAfter` is 0. That keeps a plugin under the relay's per-address limit (§ 14.2).
-4. For each answer:
+2. Put the pairs in requests of up to 100 pairs and at most 512 KB of body, and send the requests **one at a time**, to Finly's relay only (§ 11.1). No pair is posted twice. The plugin never posts to an address a client supplied, and never follows a redirect. Timeout: 60 seconds.
+3. **Pace the requests:** start each at least 1 second after the previous one ended, in this batch or an earlier one. A `retryAfter` of 0 still waits that second. That keeps a plugin under the relay's per-address limit (§ 14.2).
+4. **Apply each request's answers when they arrive,** before the next request starts and before any wait. An answer that has been applied stays applied, whatever becomes of the later requests: a failure, or the server stopping. For each answer:
    - `accepted`: clear the subscription's pending titles, and count the push for pacing.
    - `gone`: delete the subscription.
    - `refused`: drop the blob, clear the pending titles, keep the subscription. Keeping the titles would rebuild the same refused blob at every slot; the app's own check finds the content anyway.
-   - `again`: send the pair again after `retryAfter` seconds, with the others that came back `again`. At most 3 re-sends per pair. After the third, drop the blob but **keep the pending titles** for the subscription's next slot, without counting a push for pacing: the relay was busy, not wrong. A re-send doesn't count against pacing.
+   - `again`: drop the blob, **keep the pending titles**, and send the subscription again `retryAfter` seconds after the answer arrived. The relay was busy, not wrong, so nothing here counts as a push for pacing.
+     - **Nothing else waits for it.** If `retryAfter` is at most 5 seconds, the plugin waits for it, once the batch's other requests have gone, and sends again in the same run. If it is longer, the subscription is held until then (§ 12.5) and the run ends without it: a burst that ends meanwhile is sent at once.
+     - **What is sent again is built anew:** step 1 again, from the pending titles as they are then, sealed then, after § 12.4's checks. Titles added meanwhile are in it.
+     - **At most 3 re-sends.** After the third, or at once when `retryAfter` is more than 1,200 seconds, the titles wait for the subscription's next slot, 20 minutes on, and the count starts again there.
+     - A parked subscription (§ 12.5) isn't sent again: its next try is a day later.
    - Any other string: `again`.
 5. **The request as a whole:**
    - An `answers` array whose length isn't the request's number of pairs, or an answer that isn't JSON: `again` for every pair, with `retryAfter` 60.
    - No connection, a timeout, a 5xx (including Cloudflare's error 1102 when a request runs out of CPU), Cloudflare's 429 or 1027: `again` for every pair, with `retryAfter` 60.
-   - `404 unknown_version` or `404 not_found`: the relay doesn't serve this route version. Send nothing, drop the batch, keep every subscription, and keep the pending titles. Check the relay's versions again before the next batch (§ 15).
+   - After either of those, the batch's other requests still go. One request that fails doesn't hold up the pairs after it.
+   - `404 unknown_version` or `404 not_found`: the relay doesn't serve this route version. Send nothing more, drop the batch, keep every subscription, and keep the pending titles for each subscription's next slot. Check the relay's versions again before the next batch (§ 15).
    - `400`, `405` or `413`: the plugin's bug. Drop the batch and keep the subscriptions.
 
 A dropped blob loses only a hint. The app's own background refresh still finds the content.

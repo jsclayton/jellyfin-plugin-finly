@@ -375,6 +375,9 @@ internal sealed class RecordingSender : IBatchSender
     /// <summary>Gets or sets what the sender throws after its first request's answers, when it should.</summary>
     public Exception? FailureAfterTheFirstRequest { get; set; }
 
+    /// <summary>Gets or sets what the sender waits for before its first request, so a test can keep a run going.</summary>
+    public Task? Until { get; set; }
+
     /// <summary>Gets or sets answers the sender hands over as they are, in place of its own.</summary>
     public Func<IReadOnlyList<Delivery>, IEnumerable<RequestAnswers>>? Raw { get; set; }
 
@@ -391,7 +394,7 @@ internal sealed class RecordingSender : IBatchSender
 
     private async IAsyncEnumerable<RequestAnswers> Requests(IReadOnlyList<Delivery> batch)
     {
-        await Task.CompletedTask;
+        await (Until ?? Task.CompletedTask);
         if (Raw is not null)
         {
             foreach (var answers in Raw(batch))

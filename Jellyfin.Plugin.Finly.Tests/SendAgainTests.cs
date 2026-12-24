@@ -283,6 +283,47 @@ public sealed class SendAgainTests : IDisposable
     }
 
     [Fact]
+    public async Task PairWhoseTimeIsAlreadyPastWhenTheRunEndsIsSentAtOnce()
+    {
+        var phones = Phones(105);
+
+        // The first request's pairs are asked for again in 6 seconds. The relay then holds the second request until
+        // it times out, a minute later.
+        _relay.Answer = r => _relay.Requests.Count switch
+        {
+            1 => FakeRelay.Answers(r.Pairs.Select(_ => "again"), retryAfter: 6),
+            2 => null,
+            _ => FakeRelay.Answers(r.Pairs.Select(_ => "accepted")),
+        };
+
+        _server.Add(_server.Movie(_server.Movies, "PG"));
+        await _server.RunFor(Burst.QuietWait);
+        var start = _server.Time.Now;
+        await _server.RunFor(RelaySender.RequestGap + RelaySender.RequestTimeout);
+        var ended = start + RelaySender.RequestGap + RelaySender.RequestTimeout;
+        Assert.Equal(2, _relay.Requests.Count);
+        Assert.Equal(1, _relay.Cancelled);
+
+        // The run has ended, and the first pairs' time (6 seconds after the start) is long past: the slot is now,
+        // the timer was set for now, and it has fired.
+        Assert.Equal(ended, _server.Batcher.NextSlot);
+        Assert.Null(_server.Timer.DueAt);
+
+        // They go as soon as the second since the last request is over.
+        await _server.RunFor(RelaySender.RequestGap);
+        Assert.Equal(3, _relay.Requests.Count);
+        Assert.Equal(ended + RelaySender.RequestGap, _relay.Requests[2].At);
+        Assert.Equal(phones.Take(100).Select(p => p.Handle), Handles(_relay.Requests[2]));
+
+        // The timed-out pairs come back a minute after their request ended.
+        await _server.RunTo(ended + TimeSpan.FromSeconds(60));
+        Assert.Equal(4, _relay.Requests.Count);
+        Assert.Equal(ended + TimeSpan.FromSeconds(60), _relay.Requests[3].At);
+        Assert.Equal(phones.Skip(100).Select(p => p.Handle), Handles(_relay.Requests[3]));
+        Assert.Null(_server.Batcher.NextSlot);
+    }
+
+    [Fact]
     public async Task StrikeADayAfterTheFirstParks()
     {
         var (stuck, _) = TwoPhones();

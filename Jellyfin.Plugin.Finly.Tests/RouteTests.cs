@@ -56,7 +56,7 @@ public sealed class RouteTests : IDisposable
         Assert.Equal("[1]", info.Json.GetProperty("protocols").GetRawText());
         Assert.True(info.Json.GetProperty("enabled").GetBoolean());
         Assert.Equal("https://getfinly.app/apns", info.Json.GetProperty("relay").GetString());
-        Assert.Equal("[1]", info.Json.GetProperty("blobVersions").GetRawText());
+        Assert.Equal("[1,2]", info.Json.GetProperty("blobVersions").GetRawText());
         Assert.Equal("""{"registered":false}""", info.Json.GetProperty("subscription").GetRawText());
     }
 
@@ -370,8 +370,8 @@ public sealed class RouteTests : IDisposable
 
     [Theory]
     [InlineData]
-    [InlineData(2)]
-    [InlineData(0, 2, 3)]
+    [InlineData(3)]
+    [InlineData(0, 3, 4)]
     public async Task RegisterWithNoBlobVersionInCommonIsRefused(params int[] blobVersions)
     {
         _server.AsSignIn("ann-phone-token");
@@ -380,7 +380,7 @@ public sealed class RouteTests : IDisposable
 
         Assert.Equal(409, put.Status);
         Assert.Equal("no_common_blob_version", put.Error);
-        Assert.Equal("[1]", put.Json.GetProperty("blobVersions").GetRawText());
+        Assert.Equal("[1,2]", put.Json.GetProperty("blobVersions").GetRawText());
         Assert.Empty(_server.Store.Load());
     }
 
@@ -391,7 +391,150 @@ public sealed class RouteTests : IDisposable
 
         var put = await _server.Put(TestServer.Handle(), TestServer.Key(), 3, 1, 2);
 
-        Assert.Equal(1, put.Json.GetProperty("blobVersion").GetInt32());
+        Assert.Equal(2, put.Json.GetProperty("blobVersion").GetInt32());
+    }
+
+    [Fact]
+    public async Task RegisterForSignedPushesAnswersWithTheSendersPublicKeyAndInfoRepeatsIt()
+    {
+        _server.AsSignIn("ann-phone-token");
+
+        var put = await _server.Put(TestServer.Handle(), TestServer.Key(), 1, 2);
+
+        Assert.Equal(200, put.Status);
+        var sender = Sender(put.Json);
+        Assert.Equal(
+            $$"""{"registered":true,"blobVersion":2,"expiresAt":"2027-01-30T19:01:40Z","senderPublicKey":"{{sender}}"}""",
+            put.Json.GetRawText());
+        Assert.Equal(32, Opener.Bytes(sender!).Length);
+        var stored = Assert.Single(_server.Store.Load());
+        Assert.Equal(2, stored.BlobVersion);
+        Assert.Equal(sender, TestServer.Base64UrlOf(Opener.PublicOf(stored.SenderKey!.PrivateKey)));
+
+        Assert.Equal(put.Json.GetRawText(), (await _server.Info()).Json.GetProperty("subscription").GetRawText());
+        _server.Restart();
+        Assert.Equal(put.Json.GetRawText(), (await _server.Info()).Json.GetProperty("subscription").GetRawText());
+    }
+
+    [Fact]
+    public async Task AppThatOffersOnlyVersionOneGetsTodaysAnswersAndNoSenderKey()
+    {
+        _server.AsSignIn("ann-phone-token");
+
+        // The body the app sends today, as it is.
+        var put = await _server.Put("""{"handle":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc","publicKey":"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk","blobVersions":[1]}""");
+
+        Assert.Equal(200, put.Status);
+        Assert.Equal("""{"registered":true,"blobVersion":1,"expiresAt":"2027-01-30T19:01:40Z"}""", put.Json.GetRawText());
+        var version = typeof(Plugin).Assembly.GetName().Version!.ToString(3);
+        Assert.Equal(
+            $$$"""{"version":"{{{version}}}","protocols":[1],"enabled":true,"relay":"https://getfinly.app/apns","blobVersions":[1,2],"subscription":{"registered":true,"blobVersion":1,"expiresAt":"2027-01-30T19:01:40Z"}}""",
+            (await _server.Info()).Json.GetRawText());
+        Assert.Null(Assert.Single(_server.Store.Load()).SenderKey);
+        Assert.DoesNotContain("sender", File.ReadAllText(_server.Store.FilePath), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task SameSignInKeepsItsSendersKeyThroughARenewalWhateverHandleAndKeyItBrings()
+    {
+        _server.AsSignIn("ann-phone-token");
+        var first = Sender((await _server.Put(TestServer.Handle(1), TestServer.Key(1), 1, 2)).Json);
+        Assert.NotNull(first);
+
+        Assert.Equal(first, Sender((await _server.Put(TestServer.Handle(1), TestServer.Key(1), 1, 2)).Json));
+        _server.Restart();
+        _server.Time.Now = _server.Time.Now.AddDays(20);
+        Assert.Equal(first, Sender((await _server.Put(TestServer.Handle(2), TestServer.Key(2), 2)).Json));
+
+        // Another sign-in has a key of its own.
+        _server.AsSignIn("ann-ipad-token");
+        var iPad = Sender((await _server.Put(TestServer.Handle(1), TestServer.Key(1), 1, 2)).Json);
+        Assert.NotNull(iPad);
+        Assert.NotEqual(first, iPad);
+    }
+
+    [Fact]
+    public async Task NewSignInOnTheSamePhoneGetsANewSendersKey()
+    {
+        _server.AsSignIn("ann-phone-token");
+        var first = Sender((await _server.Put(TestServer.Handle(), TestServer.Key(), 1, 2)).Json);
+        _server.Devices.SignIn(Ann, "ann-phone", 13, "ann-phone-token-2");
+        _server.AsSignIn("ann-phone-token-2");
+
+        var second = Sender((await _server.Put(TestServer.Handle(), TestServer.Key(), 1, 2)).Json);
+
+        Assert.NotNull(second);
+        Assert.NotEqual(first, second);
+        Assert.Single(_server.Store.Load());
+    }
+
+    [Fact]
+    public async Task GoingBackToVersionOneDropsTheSendersKeyAndTheNextIsANewOne()
+    {
+        _server.AsSignIn("ann-phone-token");
+        var first = Sender((await _server.Put(TestServer.Handle(), TestServer.Key(), 1, 2)).Json);
+
+        var one = await _server.Put(TestServer.Handle(), TestServer.Key(), 1);
+
+        Assert.Equal("""{"registered":true,"blobVersion":1,"expiresAt":"2027-01-30T19:01:40Z"}""", one.Json.GetRawText());
+        Assert.DoesNotContain("sender", File.ReadAllText(_server.Store.FilePath), StringComparison.OrdinalIgnoreCase);
+
+        var second = Sender((await _server.Put(TestServer.Handle(), TestServer.Key(), 1, 2)).Json);
+        Assert.NotNull(second);
+        Assert.NotEqual(first, second);
+    }
+
+    [Fact]
+    public async Task ServerThatCannotSealTheSignedVersionNeverOffersIt()
+    {
+        // The subscription agreed version 2 while the server could.
+        _server.AsSignIn("ann-phone-token");
+        Assert.NotNull(Sender((await _server.Put(TestServer.Handle(), TestServer.Key(), 1, 2)).Json));
+        _server.Seals = new Sending.SealCheck(() => { }, () => throw new InvalidOperationException(), Microsoft.Extensions.Logging.Abstractions.NullLogger<Sending.SealCheck>.Instance);
+
+        // info shows no sender key, so the app registers again, and gets version 1.
+        var info = await _server.Info();
+        Assert.Equal("[1]", info.Json.GetProperty("blobVersions").GetRawText());
+        Assert.Equal("""{"registered":true,"blobVersion":2,"expiresAt":"2027-01-30T19:01:40Z"}""", info.Json.GetProperty("subscription").GetRawText());
+        Assert.Equal("[1]", (await _server.Put(TestServer.Handle(), TestServer.Key(), 2)).Json.GetProperty("blobVersions").GetRawText());
+
+        var put = await _server.Put(TestServer.Handle(), TestServer.Key(), 1, 2);
+
+        Assert.Equal("""{"registered":true,"blobVersion":1,"expiresAt":"2027-01-30T19:01:40Z"}""", put.Json.GetRawText());
+    }
+
+    [Fact]
+    public async Task SendersPrivateKeyIsInNoAnswerNoLogLineAndNoText()
+    {
+        _server.AsSignIn("ann-phone-token");
+        var answers = new List<Answer>
+        {
+            await _server.Put(TestServer.Handle(), TestServer.Key(), 1, 2),
+            await _server.Put(TestServer.Handle(), TestServer.Key(), 1, 2),
+            await _server.Info(),
+            _server.Admin(),
+            await _server.Admin(true),
+        };
+        var stored = _server.Subscriptions.Find(new Subscriptions.SignIn(Ann, "ann-phone", 11))!;
+        var key = stored.SenderKey!.PrivateKey;
+
+        // Then every way the plugin logs about subscriptions: some pruned, and a file it can't read.
+        _server.Devices.Rows.RemoveAll(d => d.Id == 11);
+        _server.Subscriptions.Prune();
+        _server.RestartWithFile("{ not json: " + TestServer.Base64UrlOf(key));
+        answers.Add(_server.Admin());
+        Assert.Equal(2, _server.SubscriptionsLogger.Entries.Count);
+
+        var texts = answers.Select(a => a.Json.GetRawText())
+            .Concat(_server.SubscriptionsLogger.Entries.Select(e => e.Message + e.Exception))
+            .Append(stored.ToString())
+            .Append(stored.SenderKey.ToString())
+            .Append(JsonSerializer.Serialize(stored))
+            .ToList();
+        foreach (var form in new[] { TestServer.Base64UrlOf(key), Convert.ToBase64String(key), Convert.ToHexString(key), string.Join(',', key), string.Join(", ", key) })
+        {
+            Assert.All(texts, text => Assert.DoesNotContain(form, text, StringComparison.OrdinalIgnoreCase));
+        }
     }
 
     [Fact]
@@ -447,4 +590,8 @@ public sealed class RouteTests : IDisposable
 
         Assert.Empty(_server.Store.Load());
     }
+
+    /// <summary>The sender's public key in a subscription's answer, or <c>null</c> when it has none.</summary>
+    private static string? Sender(JsonElement subscription) =>
+        subscription.TryGetProperty("senderPublicKey", out var key) ? key.GetString() : null;
 }

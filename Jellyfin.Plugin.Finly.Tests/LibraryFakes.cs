@@ -253,11 +253,11 @@ internal sealed class NewsServer : IDisposable
     });
 
     /// <summary>A sign-in of this user with a subscription, to this public key or a placeholder.</summary>
-    public Subscription Subscribe(User user, string deviceId, byte[]? publicKey = null, string? handle = null)
+    public Subscription Subscribe(User user, string deviceId, byte[]? publicKey = null, string? handle = null, int blobVersion = Blob.Version1)
     {
         var row = ++_rows;
         Devices.SignIn(user.Id, deviceId, row, "token-" + row);
-        return Subscriptions.Register(new SignIn(user.Id, deviceId, row), handle ?? "handle-" + row, publicKey ?? TestServer.Key(), 1)!;
+        return Subscriptions.Register(new SignIn(user.Id, deviceId, row), handle ?? "handle-" + row, publicKey ?? TestServer.Key(), blobVersion)!;
     }
 
     public Movie Movie(CollectionFolder library, string? rating = null, string name = "A Movie") =>

@@ -2,6 +2,10 @@
 
 `just release <version>` takes the release notes from the section headed `## <version>`. It refuses a version that has no section here, or an empty one.
 
+## 1.2.0
+
+- The plugin can now sign each push it seals, so the app can tell a push from this server's plugin from one sealed by anyone else. Apps that don't ask for this keep getting the current format.
+
 ## 1.1.2
 
 - A push that the relay asks the plugin to send again later no longer holds up the pushes for everyone else on the server.

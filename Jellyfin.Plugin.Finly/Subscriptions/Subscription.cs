@@ -9,6 +9,10 @@ namespace Jellyfin.Plugin.Finly.Subscriptions;
 /// <param name="BlobVersion">The blob version chosen at register.</param>
 /// <param name="Created">When it was first registered.</param>
 /// <param name="Renewed">When it was last registered.</param>
+/// <param name="SenderKey">
+/// The plugin's key pair for a version 2 subscription. <c>null</c> for version 1, and for a version 2 subscription
+/// whose stored key is missing or unusable: nothing is sent to that one until its app registers again.
+/// </param>
 public sealed record Subscription(
     Guid UserId,
     string DeviceId,
@@ -17,7 +21,8 @@ public sealed record Subscription(
     byte[] PublicKey,
     int BlobVersion,
     DateTimeOffset Created,
-    DateTimeOffset Renewed)
+    DateTimeOffset Renewed,
+    SenderKey? SenderKey = null)
 {
     /// <summary>How long a subscription lasts without renewal (PROTOCOL.md § 14).</summary>
     public static readonly TimeSpan Lifetime = TimeSpan.FromDays(60);

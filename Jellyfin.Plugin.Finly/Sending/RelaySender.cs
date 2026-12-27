@@ -300,12 +300,24 @@ public sealed class RelaySender : IBatchSender, IDisposable
         var subscription = delivery.Subscription;
         try
         {
-            if (subscription.BlobVersion != Blob.Version || !PublicKeys.IsUsable(subscription.PublicKey))
+            if (!PublicKeys.IsUsable(subscription.PublicKey))
             {
                 return null;
             }
 
-            var blob = Blob.Seal(delivery.Message.Encode(sealedAt), subscription.PublicKey);
+            // The version the subscription chose, and never another: what can't be signed isn't sent unsigned.
+            var message = delivery.Message.Encode(sealedAt);
+            var blob = subscription.BlobVersion switch
+            {
+                Blob.Version1 => Blob.Seal(message, subscription.PublicKey),
+                Blob.Version2 when subscription.SenderKey is { } sender => Blob.SealSigned(message, subscription.PublicKey, sender.PrivateKey),
+                _ => null,
+            };
+            if (blob is null)
+            {
+                return null;
+            }
+
             var json = PairJson(subscription.Handle, Base64Url.Encode(blob));
             return EnvelopeBytes + json.Length <= MaxBodyBytes ? new Pair(delivery, json) : null;
         }

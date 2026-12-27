@@ -22,7 +22,10 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.TryAddSingleton(TimeProvider.System);
         serviceCollection.AddSingleton<SubscriptionService>();
         serviceCollection.AddHostedService<SubscriptionSweeper>();
-        serviceCollection.AddHostedService<SealCheck>();
+
+        // One instance: the start-up check, and the routes, which offer only what it could seal.
+        serviceCollection.AddSingleton<SealCheck>();
+        serviceCollection.AddHostedService(services => services.GetRequiredService<SealCheck>());
         serviceCollection.AddSingleton<IBatchSender, RelaySender>();
         serviceCollection.AddSingleton<Batcher>();
         serviceCollection.AddHostedService<NewContentListener>();

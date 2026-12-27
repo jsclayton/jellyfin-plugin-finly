@@ -3,6 +3,7 @@ using System.Text.Json;
 using Jellyfin.Plugin.Finly.Configuration;
 using Jellyfin.Plugin.Finly.Sending;
 using Jellyfin.Plugin.Finly.Subscriptions;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Jellyfin.Plugin.Finly.Tests;
@@ -19,6 +20,7 @@ public sealed class RelaySenderTests : IDisposable
 
     private readonly QueueTime _time = new();
     private readonly PluginConfiguration _configuration = new();
+    private readonly RecordingLogger<RelaySender> _logger = new();
     private readonly FakeRelay _relay;
     private readonly RelaySender _sender;
     private List<RequestAnswers> _answers = new();
@@ -26,7 +28,7 @@ public sealed class RelaySenderTests : IDisposable
     public RelaySenderTests()
     {
         _relay = new FakeRelay(_time);
-        _sender = new RelaySender(new FinlySettings(Relay, () => _configuration), _time, NullLogger<RelaySender>.Instance, _relay);
+        _sender = new RelaySender(new FinlySettings(Relay, () => _configuration), _time, _logger, _relay);
     }
 
     public void Dispose() => _sender.Dispose();
@@ -346,7 +348,7 @@ public sealed class RelaySenderTests : IDisposable
     {
         var (batch, _) = Batch(4);
         var tooLong = new string('h', RelaySender.MaxBodyBytes);
-        batch[0] = batch[0] with { Subscription = batch[0].Subscription with { BlobVersion = 2 } };
+        batch[0] = batch[0] with { Subscription = batch[0].Subscription with { BlobVersion = 3 } };
         batch[1] = batch[1] with { Subscription = batch[1].Subscription with { PublicKey = new byte[32] } };
         batch[2] = batch[2] with { Subscription = batch[2].Subscription with { Handle = tooLong } };
 
@@ -357,6 +359,65 @@ public sealed class RelaySenderTests : IDisposable
 
         // The relay never saw the three: their answer isn't one of its own.
         Assert.Equal(new[] { false, true }, _answers.Select(r => r.FromRelay));
+    }
+
+    [Fact]
+    public async Task PushAfterARegisterForSignedPushesOpensWithTheSendersKeyItAnsweredAndNoOther()
+    {
+        using var server = new TestServer();
+        var ann = Guid.NewGuid();
+        server.Devices.SignIn(ann, "ann-phone", 1, "t1");
+        server.AsSignIn("t1");
+        var app = KeyPair.New();
+        var put = await server.Put(TestServer.Handle(), app.Public, 1, 2);
+        var sender = Opener.Bytes(put.Json.GetProperty("senderPublicKey").GetString()!);
+        var message = new PushMessage(new[] { new Title(TitleKind.Movie, Guid.NewGuid()) }, false, _time.Now);
+
+        // A restart between the register and the push changes nothing.
+        server.Restart();
+        await Send(new[] { new Delivery(Assert.Single(server.Subscriptions.Prune()), message) });
+
+        var (_, text) = Assert.Single(Assert.Single(_relay.Requests).Pairs);
+        var blob = Opener.Bytes(text);
+        Assert.Equal(481, blob.Length);
+        Assert.Equal(2, blob[0]);
+        Assert.Equal(message.Encode(_time.Now), Opener.OpenSigned(blob, app.Private, sender));
+        Assert.ThrowsAny<Exception>(() => Opener.OpenSigned(blob, app.Private, KeyPair.New().Public));
+        Assert.ThrowsAny<Exception>(() => Opener.OpenSigned(blob, app.Private, app.Public));
+        Assert.ThrowsAny<Exception>(() => Opener.Open(blob, app.Private));
+    }
+
+    [Fact]
+    public async Task EachSubscriptionIsSealedInTheVersionItChose()
+    {
+        var (batch, keys) = Batch(2);
+        var sender = KeyPair.New();
+        batch[1] = batch[1] with { Subscription = batch[1].Subscription with { BlobVersion = 2, SenderKey = new SenderKey(sender.Private) } };
+
+        await Send(batch);
+
+        var blobs = Assert.Single(_relay.Requests).Pairs.Select(p => Opener.Bytes(p.Blob)).ToList();
+        Assert.Equal(new byte[] { 1, 2 }, blobs.Select(b => b[0]));
+        Assert.Equal(batch[0].Message.Encode(_time.Now), Opener.Open(blobs[0], keys[0].Private));
+        Assert.Equal(batch[1].Message.Encode(_time.Now), Opener.OpenSigned(blobs[1], keys[1].Private, sender.Public));
+    }
+
+    [Fact]
+    public async Task SignedPushThatCantBeSealedIsNeverSentUnsigned()
+    {
+        var (batch, _) = Batch(3);
+
+        // One whose key is missing from the file, and one whose seal fails.
+        batch[0] = batch[0] with { Subscription = batch[0].Subscription with { BlobVersion = 2 } };
+        batch[1] = batch[1] with { Subscription = batch[1].Subscription with { BlobVersion = 2, SenderKey = new SenderKey(new byte[31]) } };
+
+        var outcomes = await Send(batch);
+
+        Assert.Equal(new[] { DeliveryOutcome.Refused, DeliveryOutcome.Refused, DeliveryOutcome.Accepted }, outcomes);
+        Assert.Equal(new[] { batch[2].Subscription.Handle }, Assert.Single(_relay.Requests).Pairs.Select(p => p.Handle));
+        var entry = Assert.Single(_logger.Entries, e => e.Level == LogLevel.Warning);
+        Assert.Equal("Finly couldn't seal a message, so it is dropped: ArgumentException", entry.Message);
+        Assert.Null(entry.Exception);
     }
 
     [Fact]

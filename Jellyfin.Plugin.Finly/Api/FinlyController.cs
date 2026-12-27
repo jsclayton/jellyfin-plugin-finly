@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Jellyfin.Data.Queries;
 using Jellyfin.Plugin.Finly.Configuration;
+using Jellyfin.Plugin.Finly.Sending;
 using Jellyfin.Plugin.Finly.Subscriptions;
 using MediaBrowser.Controller.Devices;
 using MediaBrowser.Controller.Net;
@@ -27,9 +28,6 @@ public class FinlyController : ControllerBase
     /// <summary>The route versions this plugin serves, <c>/Finly/v&lt;N&gt;/…</c>.</summary>
     public static readonly IReadOnlyList<int> Protocols = new[] { 1 };
 
-    /// <summary>The blob versions this plugin seals.</summary>
-    public static readonly IReadOnlyList<int> BlobVersions = new[] { 1 };
-
     /// <summary>The largest request body a route reads (PROTOCOL.md § 11).</summary>
     public const int MaxBodyBytes = 4096;
 
@@ -40,18 +38,21 @@ public class FinlyController : ControllerBase
     private readonly IDeviceManager _devices;
     private readonly IAuthorizationContext _authorization;
     private readonly FinlySettings _settings;
+    private readonly SealCheck _seals;
 
     /// <summary>Initializes a new instance of the <see cref="FinlyController"/> class.</summary>
     /// <param name="subscriptions">The subscriptions.</param>
     /// <param name="devices">Jellyfin's device rows.</param>
     /// <param name="authorization">Reads the request's sign-in.</param>
     /// <param name="settings">The plugin's settings.</param>
-    public FinlyController(SubscriptionService subscriptions, IDeviceManager devices, IAuthorizationContext authorization, FinlySettings settings)
+    /// <param name="seals">Which blob versions the plugin can seal on this server.</param>
+    public FinlyController(SubscriptionService subscriptions, IDeviceManager devices, IAuthorizationContext authorization, FinlySettings settings, SealCheck seals)
     {
         _subscriptions = subscriptions;
         _devices = devices;
         _authorization = authorization;
         _settings = settings;
+        _seals = seals;
     }
 
     /// <summary><c>info</c>: whether the plugin is here, what it speaks, and this sign-in's subscription.</summary>
@@ -72,7 +73,7 @@ public class FinlyController : ControllerBase
             WriteInts(w, "protocols", Protocols);
             w.WriteBoolean("enabled", _settings.Enabled);
             w.WriteString("relay", _settings.Relay);
-            WriteInts(w, "blobVersions", BlobVersions);
+            WriteInts(w, "blobVersions", _seals.BlobVersions);
             w.WritePropertyName("subscription");
             w.WriteStartObject();
             WriteSubscription(w, subscription);
@@ -112,13 +113,13 @@ public class FinlyController : ControllerBase
             return Error(StatusCodes.Status400BadRequest, "bad_public_key");
         }
 
-        var common = offered.Where(v => BlobVersions.Contains(v)).DefaultIfEmpty(0).Max();
+        var common = offered.Where(v => _seals.BlobVersions.Contains(v)).DefaultIfEmpty(0).Max();
         if (common == 0)
         {
             return Json(StatusCodes.Status409Conflict, w =>
             {
                 w.WriteString("error", "no_common_blob_version");
-                WriteInts(w, "blobVersions", BlobVersions);
+                WriteInts(w, "blobVersions", _seals.BlobVersions);
             });
         }
 
@@ -190,13 +191,19 @@ public class FinlyController : ControllerBase
         }
     }
 
-    private static void WriteSubscription(Utf8JsonWriter w, Subscription? subscription)
+    private void WriteSubscription(Utf8JsonWriter w, Subscription? subscription)
     {
         w.WriteBoolean("registered", subscription is not null);
         if (subscription is not null)
         {
             w.WriteNumber("blobVersion", subscription.BlobVersion);
             w.WriteString("expiresAt", subscription.ExpiresAt.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture));
+
+            // Not shown when it is missing, or when this server can't seal version 2: the app then registers again.
+            if (subscription.SenderKey is { } sender && _seals.BlobVersions.Contains(Blob.Version2))
+            {
+                w.WriteString("senderPublicKey", Base64Url.Encode(sender.PublicKey()));
+            }
         }
     }
 

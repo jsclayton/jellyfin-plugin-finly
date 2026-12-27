@@ -21,9 +21,7 @@ public sealed class SealCheckTests
     [Fact]
     public async Task BouncyCastleThatDoesntLoadLogsOneClearError()
     {
-        var check = new SealCheck(
-            () => throw new FileNotFoundException("Could not load file or assembly 'BouncyCastle.Cryptography, Version=2.0.0.0'."),
-            _logger);
+        var check = Check(() => throw new FileNotFoundException("Could not load file or assembly 'BouncyCastle.Cryptography, Version=2.0.0.0'."));
 
         var start = check.StartAsync(CancellationToken.None);
 
@@ -37,7 +35,7 @@ public sealed class SealCheckTests
     [Fact]
     public async Task TypeThatDoesntLoadInsideAnotherExceptionIsALoadFailureToo()
     {
-        var check = new SealCheck(() => throw new TypeInitializationException("Hpke", new TypeLoadException()), _logger);
+        var check = Check(() => throw new TypeInitializationException("Hpke", new TypeLoadException()));
 
         await check.StartAsync(CancellationToken.None);
 
@@ -49,7 +47,7 @@ public sealed class SealCheckTests
     [Fact]
     public async Task SealThatFailsOtherwiseLogsOneErrorAndNeverStopsTheServer()
     {
-        var check = new SealCheck(() => throw new InvalidOperationException(), _logger);
+        var check = Check(() => throw new InvalidOperationException());
 
         var start = check.StartAsync(CancellationToken.None);
 
@@ -62,7 +60,7 @@ public sealed class SealCheckTests
     [Fact]
     public async Task LoggerThatThrowsNeverStopsTheServer()
     {
-        var check = new SealCheck(() => throw new FileNotFoundException(), new ThrowingLogger());
+        var check = new SealCheck(() => throw new FileNotFoundException(), () => throw new FileNotFoundException(), new ThrowingLogger());
 
         await check.StartAsync(CancellationToken.None);
     }
@@ -96,10 +94,57 @@ public sealed class SealCheckTests
     }
 
     [Fact]
-    public void ThrowawaySealRuns()
+    public void ThrowawaySealsRun()
     {
         SealCheck.SealToThrowawayKey();
+        SealCheck.SealSignedToThrowawayKey();
     }
+
+    [Fact]
+    public void ServerThatCanSealBothVersionsOffersBoth()
+    {
+        // Asked before the start-up check has run, too.
+        Assert.Equal(new[] { 1, 2 }, new SealCheck(_logger).BlobVersions);
+        Assert.Empty(_logger.Entries);
+    }
+
+    [Fact]
+    public async Task SignedSealThatFailsIsNotOfferedAndLogsOneError()
+    {
+        var tries = 0;
+        var check = new SealCheck(
+            () => { },
+            () =>
+            {
+                tries++;
+                throw new InvalidOperationException("secret");
+            },
+            _logger);
+
+        Assert.Equal(new[] { 1 }, check.BlobVersions);
+        await check.StartAsync(CancellationToken.None);
+        Assert.Equal(new[] { 1 }, check.BlobVersions);
+
+        // It is tried once, whoever asks first.
+        Assert.Equal(1, tries);
+        var entry = Assert.Single(_logger.Entries);
+        Assert.Equal(LogLevel.Error, entry.Level);
+        Assert.Equal("Finly can't sign notifications, so it offers apps only the format without a signature: a test seal failed (InvalidOperationException)", entry.Message);
+        Assert.Null(entry.Exception);
+    }
+
+    [Fact]
+    public async Task PluginThatCannotSealAtAllDoesntOfferTheSignedVersion()
+    {
+        var check = Check(() => throw new FileNotFoundException());
+
+        await check.StartAsync(CancellationToken.None);
+
+        Assert.Equal(new[] { 1 }, check.BlobVersions);
+    }
+
+    /// <summary>A check whose two seals both fail this way, as they do without BouncyCastle.</summary>
+    private SealCheck Check(Action seal) => new(seal, seal, _logger);
 
     /// <summary>A load context that holds the plugin's assembly, and fails to load BouncyCastle.</summary>
     private sealed class WithoutBouncyCastle : AssemblyLoadContext

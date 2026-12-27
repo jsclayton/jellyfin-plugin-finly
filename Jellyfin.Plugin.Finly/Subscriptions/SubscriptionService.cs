@@ -1,4 +1,5 @@
 using Jellyfin.Data.Queries;
+using Jellyfin.Plugin.Finly.Sending;
 using MediaBrowser.Controller.Devices;
 using Microsoft.Extensions.Logging;
 
@@ -180,8 +181,17 @@ public sealed class SubscriptionService
             if (index >= 0)
             {
                 var old = subscriptions[index];
-                var created = old.DeviceRowId == signIn.DeviceRowId ? old.Created : now;
-                var updated = new Subscription(signIn.UserId, signIn.DeviceId, signIn.DeviceRowId, handle, publicKey, blobVersion, created, now);
+                var renews = old.DeviceRowId == signIn.DeviceRowId;
+                var updated = new Subscription(
+                    signIn.UserId,
+                    signIn.DeviceId,
+                    signIn.DeviceRowId,
+                    handle,
+                    publicKey,
+                    blobVersion,
+                    renews ? old.Created : now,
+                    now,
+                    SenderKeyFor(blobVersion, renews ? old.SenderKey : null));
                 subscriptions[index] = updated;
                 Save(subscriptions);
                 return updated;
@@ -209,7 +219,7 @@ public sealed class SubscriptionService
                 }
             }
 
-            var added = new Subscription(signIn.UserId, signIn.DeviceId, signIn.DeviceRowId, handle, publicKey, blobVersion, now, now);
+            var added = new Subscription(signIn.UserId, signIn.DeviceId, signIn.DeviceRowId, handle, publicKey, blobVersion, now, now, SenderKeyFor(blobVersion, null));
             subscriptions.Add(added);
             Save(subscriptions);
             return added;
@@ -264,6 +274,13 @@ public sealed class SubscriptionService
             return Subscriptions.ToList();
         }
     }
+
+    /// <summary>
+    /// The sender's key for a register: none for version 1. For version 2, the one a renewal keeps, so an app whose
+    /// answer was lost gets the same one when it asks again, or else a new one.
+    /// </summary>
+    private static SenderKey? SenderKeyFor(int blobVersion, SenderKey? kept) =>
+        blobVersion == Blob.Version2 ? kept ?? SenderKey.New() : null;
 
     /// <summary>
     /// Saves the list. If the save fails, the list in memory, which holds a change the file doesn't, is dropped, so

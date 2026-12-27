@@ -154,7 +154,7 @@ GET /Finly/Info
 }
 ```
 
-`subscription` is what `register` answered (§ 11.2), so it has a `senderPublicKey` only for a version 2 subscription. A version 2 subscription **without** one has lost its sender key (§ 12.1): the plugin sends it nothing until the app registers again. The app compares the key with the one it holds (§ 13).
+`subscription` is what `register` answered (§ 11.2), so it has a `senderPublicKey` only for a version 2 subscription. A version 2 subscription **without** one has lost its sender key (§ 12.1), or this server can't seal version 2 now. Either way, the plugin sends it nothing until the app registers again. The app checks for that, and compares the key with the one it holds (§ 13).
 
 `subscription` is `{"registered": false}` when this sign-in has none, including when the stored subscription belongs to an earlier device row with the same `DeviceId` (§ 12.2).
 
@@ -227,12 +227,12 @@ In the plugin's own data file, written atomically, never logged:
 | created | when it was first registered |
 | renewed | when it was last registered |
 
-Never the app's private key, and never an APNs token: the plugin can't read one. The sender's private key is the plugin's own. It is in the data file only (and in one kept aside, below), which on Linux and macOS only the server's own account may read. It is never logged, and no route gives it to anyone, an admin included. It goes when its subscription goes. Everything else (pending items, send times, re-sends) lives in memory and goes with a restart, which at worst costs one push too many or one too few.
+Never the app's private key, and never an APNs token: the plugin can't read one. The sender's private key is the plugin's own. It is in the data file only (and in one kept aside, below), which on Linux and macOS only the server's own account may read. It is never logged, and no route gives it to anyone, an admin included. It goes from the data file when its subscription goes. Everything else (pending items, send times, re-sends) lives in memory and goes with a restart, which at worst costs one push too many or one too few.
 
 **A data file the plugin can't read is never written over.** There are two cases, and the file's version is judged before its rows:
 
 - **A later version of the plugin wrote it** (the server went back to an earlier one). The plugin leaves the file as it is, holds no subscriptions and sends nothing, until it is updated and the server restarts. `info` then answers `enabled: false` and `registered: false`.
-- **Anything else it can't read.** The plugin renames the file to `subscriptions.json.unread`, beside its own, and starts with none (§ 12.2, 6). One such file is kept, the newest. If the rename fails, the plugin writes nothing, and tries again at the next call.
+- **Anything else it can't read.** The plugin renames the file to `subscriptions.json.unread`, beside its own, and starts with none (§ 12.2, 6). One such file is kept, the newest. It can keep the sender's private keys of subscriptions that have ended, until a newer one replaces it or the plugin is removed. Nothing is sealed with them again. If the rename fails, the plugin writes nothing, and tries again at the next call.
 
 **A version 2 subscription with no usable sender key** is not a damaged row, and the file is read as usual. The plugin seals nothing for that subscription, in either version, and `info` shows it without a `senderPublicKey`. Its app's next register makes a new key pair. This is what an earlier version of the plugin leaves behind (§ 15).
 
@@ -326,7 +326,9 @@ A dropped blob loses only a hint. The app's own background refresh still finds t
 - **Handles:** one per sign-in, minted together. Every attest and mint asks for 20 (relay § 6.4), and the app keeps the ones it needs and discards the rest. Renewed at **20 days**, when the APNs token changes, and before any register after `info` said `registered: false`, each only while the first rule above holds. An old handle is never sent to a plugin again.
 - **Register** each sign-in after each mint, when its person has new-content notifications on, its server's `info` lists protocol 1 and `enabled: true`, and its `relay`, in normal form (§ 11.1), equals the app's own relay in the same form. § 11.2's table says what the app does with each answer.
 - **Remove** when the switch goes off, at sign-out, when the sign-in is removed, and when the sign-in goes dormant. At sign-out, send `DELETE` **before** Jellyfin's `POST /Sessions/Logout`, while the token is still valid. If the `DELETE` fails, the device-row check ends the subscription at the next send.
-- **Check `info`** at most once a day per sign-in, when the app already talks to that server. If the plugin has dropped the subscription (`gone`, a lost file, a rotation), mint and register again. An app that offers version 2 also registers again when the sender's public key in `info` isn't what it holds for that subscription: another key, none where it holds one, or one where it holds none. An answer was lost, the server's data file was restored from a backup, or an earlier version of the plugin has written it (§ 15).
+- **Check `info`** at most once a day per sign-in, when the app already talks to that server. If the plugin has dropped the subscription (`gone`, a lost file, a rotation), mint and register again. An app that offers version 2 also registers again in either of these cases:
+  - **`info` shows a version 2 subscription with no `senderPublicKey`, whatever the app holds,** even when it holds no key either. The plugin sends that subscription nothing until the app registers again. Its sender key is lost (§ 12.1), an earlier version of the plugin has written the data file (§ 15), or the server can't seal version 2 now.
+  - **The `senderPublicKey` in `info` isn't what the app holds** for that subscription: another key, none where it holds one, or one where it holds none. An answer was lost, or the server's data file was restored from a backup.
 - **When a push arrives:**
   1. Read `v` and `blob`. If `v` is not 1, or the blob isn't 481 bytes with a version the app opens (`0x01`, and `0x02` if it offers version 2), there is no hint.
   2. Try each push key whose subscription agreed the blob's version, until one opens the blob. A version 2 blob is opened only with the sender's public key kept beside that push key. **For a version 2 subscription, a version 1 blob opens nothing.** A key that fails costs one X25519 (two in version 2) and one failed tag.
@@ -341,7 +343,7 @@ The relay's limits are relay § 9: the lives of a challenge (120 s), a handle (3
 |---|---|---|
 | App renews handles at | 20 days | A third of the handle's 30 days in hand, for a phone that is off for a while |
 | Handles per attest or mint | always 20 | One per sign-in; a fixed count hides how many (§§ 1 to 8) |
-| Blob size | exactly 481 bytes in v1 | Inside the relay's 1 to 3,000 bytes |
+| Blob size | exactly 481 bytes, in both versions | Inside the relay's 1 to 3,000 bytes |
 | Gap between a plugin's push requests | at least 1 s | 10 requests in 10 s at most, half the per-address limit |
 | Titles per message | 24, then **many** | |
 | Pushes per subscription | 2 per 60 minutes, 20 minutes apart | Apple's "two or three per hour" |

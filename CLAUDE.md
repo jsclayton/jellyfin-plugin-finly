@@ -49,4 +49,4 @@ This repository is public. Nothing below may appear in any commit, pull request,
 - real server names or addresses, device identifiers, or anything from a private repository or tool;
 - secrets: tokens, passwords, keys, auth headers. The keys in `docs/protocol/vectors/` are test keys made from fixed labels, and nothing else is.
 
-The plugin itself never holds a key, a diagnostics address, or anything that sends data about a server beyond what `PROTOCOL.md` says it sends.
+The plugin itself never holds a key but the sender keys `PROTOCOL.md` § 9 describes. It never holds a diagnostics address, or anything that sends data about a server beyond what `PROTOCOL.md` says it sends.

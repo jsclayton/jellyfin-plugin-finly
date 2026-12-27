@@ -11,7 +11,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as L from "./lib.ts";
 
-const { b64url, hex, unhex, testBytes, utf8 } = L;
+const { b64url, concat, hex, unhex, testBytes, utf8 } = L;
 const here = import.meta.dirname;
 const out = join(here, "..", "vectors");
 let failures = 0;
@@ -37,6 +37,16 @@ const vectors: Record<string, unknown> = {};
   a.encryptions.forEach((e: { aad: string; ct: string; pt: string }, seq: number) => {
     must(hex(L.aeadSeal(ctx, seq, unhex(e.aad), unhex(e.pt))) === e.ct, `RFC 9180 A.2.1 seal seq ${seq}`);
     must(hex(L.aeadOpen(L.setupBaseR(unhex(a.enc), unhex(a.skRm), unhex(a.info)), seq, unhex(e.aad), unhex(e.ct))) === e.pt, `RFC 9180 A.2.1 open seq ${seq}`);
+  });
+
+  // RFC 9180 § A.2.3 (Auth mode, the same suite), which blob v2 is sealed in.
+  const b = JSON.parse(readFileSync(join(here, "rfc9180-a2-3.json"), "utf8"));
+  const auth = L.setupAuthS(unhex(b.pkRm), unhex(b.info), unhex(b.skSm), unhex(b.skEm));
+  must(hex(auth.enc) === b.enc && hex(auth.sharedSecret) === b.shared_secret, "RFC 9180 A.2.3 enc and shared_secret");
+  must(hex(auth.key) === b.key && hex(auth.baseNonce) === b.base_nonce && hex(auth.exporterSecret) === b.exporter_secret, "RFC 9180 A.2.3 key schedule");
+  b.encryptions.forEach((e: { aad: string; ct: string; pt: string }, seq: number) => {
+    must(hex(L.aeadSeal(auth, seq, unhex(e.aad), unhex(e.pt))) === e.ct, `RFC 9180 A.2.3 seal seq ${seq}`);
+    must(hex(L.aeadOpen(L.setupAuthR(unhex(b.enc), unhex(b.skRm), unhex(b.info), unhex(b.pkSm)), seq, unhex(e.aad), unhex(e.ct))) === e.pt, `RFC 9180 A.2.3 open seq ${seq}`);
   });
 
   const skR = testBytes("finly test vectors: push key, sign-in 1");
@@ -129,6 +139,34 @@ const vectors: Record<string, unknown> = {};
   const dashed = "0f8fad5b-d9cb-469f-a165-70867728950e";
   const right = L.idBytes(dashed), wrong = L.dotnetToByteArray(dashed);
   must(hex(right) === "0f8fad5bd9cb469fa16570867728950e" && hex(wrong) === "5bad8f0fcbd99f46a16570867728950e", "GUID bytes");
+
+  // Blob v2 (§ 9): the first message above, sealed in Auth mode with the plugin's sender key.
+  const skS = testBytes("finly test vectors: sender key, sign-in 1");
+  const pkS = L.x25519Public(skS);
+  const otherPkS = L.x25519Public(testBytes("finly test vectors: sender key, sign-in 2"));
+  const skE2 = testBytes("finly test vectors: ephemeral key, blob v2");
+  const v2 = L.sealBlob2(pkR, good, skS, skE2);
+  must(v2.blob.length === first.length, "a v2 blob is as long as a v1 blob");
+  must(hex(L.openBlob2(skR, pkS, v2.blob)) === hex(good), "blob v2 round trip");
+  const payload2 = L.apnsPayload(v2.blob);
+  const refusals2: Record<string, unknown>[] = [];
+  const refuse2 = (name: string, blob: Uint8Array, extra: { privateKeyHex?: string; senderPublicKeyHex?: string } = {}) => {
+    const sk = extra.privateKeyHex ? unhex(extra.privateKeyHex) : skR;
+    const pk = extra.senderPublicKeyHex ? unhex(extra.senderPublicKeyHex) : pkS;
+    must((() => { try { L.openBlob2(sk, pk, blob); return false; } catch { return true; } })(), `blob v2 refused: ${name}`);
+    refusals2.push({ name, ...extra, blobB64url: b64url(blob), expect: "refused" });
+  };
+  const flip = (at: number) => { const c = v2.blob.slice(); c[at] ^= 0x01; return c; };
+  refuse2("a ciphertext byte changed", flip(100));
+  refuse2("an enc byte changed", flip(5));
+  refuse2("the version byte changed", flip(0));
+  refuse2("the tag's last byte changed", flip(v2.blob.length - 1));
+  refuse2("the other sign-in's key", v2.blob, { privateKeyHex: hex(otherSkR) });
+  refuse2("another sender's key", v2.blob, { senderPublicKeyHex: hex(otherPkS) });
+  const base2 = L.setupBaseS(pkR, L.BLOB2_INFO, skE2);
+  refuse2("a Base-mode blob that carries version 2", concat(v2.aad, base2.enc, L.aeadSeal(base2, 0, v2.aad, good)));
+  refuse2("a version 1 blob relabelled as version 2", concat(v2.aad, first.slice(1)));
+
   vectors["blob.json"] = {
     about: "The blob (PROTOCOL.md § 9) and its message (§ 10). HPKE Base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305; info 'finly/push/v1'; AAD the version byte.",
     suite: { kem: "0x0020", kdf: "0x0001", aead: "0x0003" },
@@ -148,6 +186,28 @@ const vectors: Record<string, unknown> = {};
       wrongHex: hex(wrong),
     },
     rfc9180: "gen/rfc9180-a2-1.json (RFC 9180 § A.2.1) is reproduced before these are made: enc, shared_secret, key, base_nonce, exporter_secret, and seq 0 and 1.",
+    version2: {
+      about: "Blob v2 (PROTOCOL.md § 9), to `recipient` above. HPKE Auth mode, the same suite; info 'finly/push/v2'; AAD the version byte. `sender` is the plugin's key pair for the subscription. Each refusal is opened with `recipient`'s private key and `sender`'s public key, unless it gives its own.",
+      infoHex: hex(L.BLOB2_INFO),
+      sender: { privateKeyHex: hex(skS), publicKeyHex: hex(pkS), publicKeyB64url: b64url(pkS) },
+      cases: [{
+        name: "three titles",
+        messageHex: hex(good),
+        ephemeralPrivateKeyHex: hex(skE2),
+        encHex: hex(v2.ctx.enc),
+        sharedSecretHex: hex(v2.ctx.sharedSecret),
+        keyHex: hex(v2.ctx.key),
+        baseNonceHex: hex(v2.ctx.baseNonce),
+        aadHex: hex(v2.aad),
+        blobHex: hex(v2.blob),
+        blobB64url: b64url(v2.blob),
+        blobBytes: v2.blob.length,
+        apnsPayload: payload2,
+        apnsPayloadBytes: utf8(payload2).length,
+      }],
+      refusals: refusals2,
+      rfc9180: "gen/rfc9180-a2-3.json (RFC 9180 § A.2.3) is reproduced before these are made: enc, shared_secret, key, base_nonce, exporter_secret, and seq 0 and 1.",
+    },
   };
 }
 
@@ -176,5 +236,5 @@ for (const [file, v] of Object.entries(vectors)) {
     process.exit(2);
   }
 }
-console.log("self-checks: RFC 9180 A.2.1, and every round trip and refusal passed");
+console.log("self-checks: RFC 9180 A.2.1 and A.2.3, and every round trip and refusal passed");
 if (differ) process.exit(1);

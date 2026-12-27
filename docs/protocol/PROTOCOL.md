@@ -74,33 +74,39 @@ What those sections leave to the app and its senders, Finly settles here.
 
 The blob is what the plugin encrypts to one subscription's public key. The relay and Apple carry it and can't read it. The relay never looks inside it; this section is between the plugin and the app.
 
-**HPKE** ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180)), Base mode, single-shot:
+There are two versions. The app says at `register` which ones it can open, and the plugin seals the one the subscription agreed (§ 11.2). **Version 2 is signed:** the plugin seals it with a **sender key** of its own as well as to the app's key, so the app can tell a push from this server's plugin from one sealed by anyone else. Version 1 is sealed to the app's key alone.
 
-| | |
-|---|---|
-| KEM | DHKEM(X25519, HKDF-SHA256), `0x0020` |
-| KDF | HKDF-SHA256, `0x0001` |
-| AEAD | ChaCha20-Poly1305, `0x0003` |
-| `info` | the UTF-8 of `finly/push/v1` |
-| AAD | the blob's version byte, `0x01` |
+**HPKE** ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180)), single-shot:
+
+| | Version 1 | Version 2 |
+|---|---|---|
+| Mode | Base (`0x00`) | Auth (`0x02`), with the subscription's sender key |
+| KEM | DHKEM(X25519, HKDF-SHA256), `0x0020` | the same |
+| KDF | HKDF-SHA256, `0x0001` | the same |
+| AEAD | ChaCha20-Poly1305, `0x0003` | the same |
+| `info` | the UTF-8 of `finly/push/v1` | the UTF-8 of `finly/push/v2` |
+| AAD | the blob's version byte, `0x01` | the blob's version byte, `0x02` |
 
 Why this suite: CryptoKit names it (`HPKE.Ciphersuite.Curve25519_SHA256_ChachaPoly`); its keys and `enc` are 32 bytes; and ChaCha20-Poly1305 is constant time in software, where BouncyCastle's AES isn't hardware-backed on ARM servers (Raspberry Pis, ARM NAS boxes).
 
-**Blob v1**, exactly 481 bytes (642 characters):
+**The blob**, in both versions exactly 481 bytes (642 characters):
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 1 | blob version, `0x01`. It fixes the suite, `info` and AAD, so no suite IDs go in the clear |
+| 0 | 1 | blob version, `0x01` or `0x02`. It fixes the mode, the suite, `info` and AAD, so no suite IDs go in the clear |
 | 1 | 32 | `enc`: the sender's ephemeral X25519 public key |
 | 33 | 448 | ciphertext of the 432-byte message (§ 10), with its 16-byte tag |
 
 - **Each blob is one `Seal`** with a new ephemeral key. A blob is never reused for another subscription.
 - **No key hint in the clear.** The app tries each of its push keys (§ 13). A hint would save a few X25519 operations and let the relay and Apple link pushes by key.
-- **Every v1 blob is the same size**, so its size says nothing about how much changed.
-- **The plugin's sender** is RFC 9180 Base mode built on BouncyCastle's X25519, HKDF and ChaCha20-Poly1305 (BouncyCastle's C# library has no HPKE). It is checked against RFC 9180's official vectors, sender side included, and against `vectors/blob.json`. The plugin only seals; opening exists in its tests.
+- **Every blob is the same size**, in either version, so its size says nothing about how much changed.
+- **The sender key** is an X25519 key pair the plugin makes for one subscription (§ 11.2). The app gets its public half in `register`'s answer. In Auth mode, the plugin mixes a second X25519 output, of the sender's private key and the app's public key, into the blob's key, so sealing a blob that opens takes that private key, or the app's own. The sender's public key isn't in the blob.
+- **An all-zero X25519 output is refused** (RFC 9180 § 7.1.4): the one in Base mode, and each of the two in Auth mode.
+- **What a signed blob proves depends on the register.** On a connection to the server without encryption, someone who can only read it can't seal a version 2 blob the app accepts. Someone who can change what passes could still swap the keys at the register, so that the app takes theirs for the plugin's. An encrypted connection (`https`) prevents that.
+- **The plugin's sender** is RFC 9180's Base and Auth modes built on BouncyCastle's X25519, HKDF and ChaCha20-Poly1305 (BouncyCastle's C# library has no HPKE). It is checked against RFC 9180's official vectors, sender side included, and against `vectors/blob.json`. The plugin only seals; opening exists in its tests.
 - **The app** opens with CryptoKit's `HPKE.Recipient`.
 
-A blob that fails to open is refused, whatever the reason: a changed byte anywhere, a wrong key, or an unknown version.
+A blob that fails to open is refused, whatever the reason: a changed byte anywhere, a wrong key, another sender, or an unknown version. A version 1 blob whose first byte is changed to `0x02` doesn't open, and neither does a blob sealed in Base mode with version 2's `info` and AAD.
 
 ## 10. The message inside the blob
 
@@ -138,19 +144,23 @@ Errors are JSON, `{"error": "<code>"}`. Bodies are at most 4 KB.
 GET /Finly/Info
 
 200 {
-  "version": "1.1.0",
+  "version": "1.2.0",
   "protocols": [1],
   "enabled": true,
   "relay": "https://getfinly.app/apns",
-  "blobVersions": [1],
-  "subscription": {"registered": true, "blobVersion": 1, "expiresAt": "2027-01-30T19:01:40Z"}
+  "blobVersions": [1, 2],
+  "subscription": {"registered": true, "blobVersion": 2, "expiresAt": "2027-01-30T19:01:40Z",
+                   "senderPublicKey": "<base64url, 32 bytes>"}
 }
 ```
+
+`subscription` is what `register` answered (§ 11.2), so it has a `senderPublicKey` only for a version 2 subscription. A version 2 subscription **without** one has lost its sender key (§ 12.1), or this server can't seal version 2 now. Either way, the plugin sends it nothing until the app registers again. The app checks for that, and compares the key with the one it holds (§ 13).
 
 `subscription` is `{"registered": false}` when this sign-in has none, including when the stored subscription belongs to an earlier device row with the same `DeviceId` (§ 12.2).
 
 - **This route is never versioned**, so any app can ask any plugin. Later versions only add fields.
 - `protocols`: the route versions this plugin serves (`/Finly/v<N>/…`).
+- `blobVersions`: the blob versions the plugin seals (§ 9). It tries each at start-up, and lists 2 only when this server can seal it.
 - `enabled`: `false` when the server's admin has turned sending off, or when a later version of the plugin wrote its data file (§ 12.1). The app then doesn't register.
 - `relay`: the relay base the plugin posts to, in **normal form**: `https`, the scheme and host in lowercase, no default port, no trailing slash, no query or fragment. **The plugin's relay is fixed at Finly's relay**, `https://getfinly.app/apns`, and `relay` reports it: no setting changes it, and the admin page shows it as information only. A handle opens only at the relay that sealed it, so a fixed relay is the only one that could send anything. **The app still registers only when this equals, in the same normal form, the relay it mints from**, so a later plugin or app that names another relay never registers a handle it can't use.
 - A server without the plugin answers `404`. The app then polls, as before.
@@ -159,12 +169,21 @@ GET /Finly/Info
 
 ```
 PUT /Finly/v1/Subscription
-{"handle": "<base64url>", "publicKey": "<base64url, 32 bytes>", "blobVersions": [1]}
+{"handle": "<base64url>", "publicKey": "<base64url, 32 bytes>", "blobVersions": [1, 2]}
 
+200 {"registered": true, "blobVersion": 2, "expiresAt": "2027-01-30T19:01:40Z",
+     "senderPublicKey": "<base64url, 32 bytes>"}
+```
+
+An app that can open only version 1 sends `"blobVersions": [1]`, and its answer has no `senderPublicKey`:
+
+```
 200 {"registered": true, "blobVersion": 1, "expiresAt": "2027-01-30T19:01:40Z"}
 ```
 
 - `blobVersions`: the blob versions the app can open with this key. The plugin picks the highest it also seals, and stores it.
+- `senderPublicKey`: the public half of the subscription's sender key (§ 9), only when version 2 is agreed.
+- **Each version 2 subscription has a sender key pair of its own,** and keeps it through its renewals. A second `PUT` from the same device row that agrees version 2 gets the same `senderPublicKey`, whatever handle and public key it brings. So an answer that is lost does no harm: the app asks again. A `PUT` from a new device row gets a new pair. One that agrees version 1 drops the pair, and going back to version 2 makes a new one.
 - **Creating and renewing are the same call.** A sign-in has at most one subscription. A second `PUT` from the same device row replaces the handle, the public key and the blob version, keeps the creation date, and sets the renewal date to now. A `PUT` from a new device row with the same user and `DeviceId` (a new sign-in on the same phone) replaces the old subscription as a new one.
 - `expiresAt` is the renewal date plus 60 days.
 
@@ -204,15 +223,18 @@ In the plugin's own data file, written atomically, never logged:
 | handle | as the app sent it |
 | public key | 32 bytes |
 | blob version | the one chosen at register |
+| sender's private key | 32 random bytes, for a version 2 subscription only (§ 9) |
 | created | when it was first registered |
 | renewed | when it was last registered |
 
-Never a private key, and never an APNs token: the plugin can't read one. Everything else (pending items, send times, re-sends) lives in memory and goes with a restart, which at worst costs one push too many or one too few.
+Never the app's private key, and never an APNs token: the plugin can't read one. The sender's private key is the plugin's own. It is in the data file only (and in one kept aside, below), which on Linux and macOS only the server's own account may read. It is never logged, and no route gives it to anyone, an admin included. It goes from the data file when its subscription goes. Everything else (pending items, send times, re-sends) lives in memory and goes with a restart, which at worst costs one push too many or one too few.
 
 **A data file the plugin can't read is never written over.** There are two cases, and the file's version is judged before its rows:
 
 - **A later version of the plugin wrote it** (the server went back to an earlier one). The plugin leaves the file as it is, holds no subscriptions and sends nothing, until it is updated and the server restarts. `info` then answers `enabled: false` and `registered: false`.
-- **Anything else it can't read.** The plugin renames the file to `subscriptions.json.unread`, beside its own, and starts with none (§ 12.2, 6). One such file is kept, the newest. If the rename fails, the plugin writes nothing, and tries again at the next call.
+- **Anything else it can't read.** The plugin renames the file to `subscriptions.json.unread`, beside its own, and starts with none (§ 12.2, 6). One such file is kept, the newest. It can keep the sender's private keys of subscriptions that have ended, until a newer one replaces it or the plugin is removed. Nothing is sealed with them again. If the rename fails, the plugin writes nothing, and tries again at the next call.
+
+**A version 2 subscription with no usable sender key** is not a damaged row, and the file is read as usual. The plugin seals nothing for that subscription, in either version, and `info` shows it without a `senderPublicKey`. Its app's next register makes a new key pair. This is what an earlier version of the plugin leaves behind (§ 15).
 
 Removing the plugin removes its data file, whichever version wrote it, and the file kept beside it.
 
@@ -300,13 +322,16 @@ A dropped blob loses only a hint. The app's own background refresh still finds t
 - **The app contacts the relay only when a sign-in needs a handle.** It calls `challenge`, `attest` or `mint` only when at least one sign-in on the device has new-content notifications on **and** its server's `info` (§ 11.1) lists protocol 1 **and** says `enabled: true`. A server whose admin has turned sending off counts for nothing. Otherwise it sends the relay nothing: not at launch, not at sign-in, not when the APNs token changes, and not to renew. So it asks `info` first, and mints after. When the last such sign-in goes (the switch off, a sign-out, the sign-in removed, its plugin gone, or its admin turning sending off), it stops renewing, and contacts the relay again only when one qualifies again.
 - **One App Attest key per install.** The app makes it at its first mint, not before. It keeps its key ID, the sealed attested key, and the attestation's receipt (unused for now; it lets a later relay ask Apple for the fraud metric).
 - **One X25519 key pair per subscription,** made when the subscription is created and kept through renewals. The private key (32 bytes, `rawRepresentation`) is a keychain generic-password item with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, so a push can open it while the phone is locked, and a restored phone registers again. It is deleted when the subscription is removed.
+- **An app that offers blob version 2** keeps, with that private key, what each `register` answered: the version agreed, and the sender's public key when it is 2. It replaces both at every register. An app that offers only version 1 has neither to keep.
 - **Handles:** one per sign-in, minted together. Every attest and mint asks for 20 (relay § 6.4), and the app keeps the ones it needs and discards the rest. Renewed at **20 days**, when the APNs token changes, and before any register after `info` said `registered: false`, each only while the first rule above holds. An old handle is never sent to a plugin again.
 - **Register** each sign-in after each mint, when its person has new-content notifications on, its server's `info` lists protocol 1 and `enabled: true`, and its `relay`, in normal form (§ 11.1), equals the app's own relay in the same form. § 11.2's table says what the app does with each answer.
 - **Remove** when the switch goes off, at sign-out, when the sign-in is removed, and when the sign-in goes dormant. At sign-out, send `DELETE` **before** Jellyfin's `POST /Sessions/Logout`, while the token is still valid. If the `DELETE` fails, the device-row check ends the subscription at the next send.
-- **Check `info`** at most once a day per sign-in, when the app already talks to that server. If the plugin has dropped the subscription (`gone`, a lost file, a rotation), mint and register again.
+- **Check `info`** at most once a day per sign-in, when the app already talks to that server. If the plugin has dropped the subscription (`gone`, a lost file, a rotation), mint and register again. An app that offers version 2 also registers again in either of these cases:
+  - **`info` shows a version 2 subscription with no `senderPublicKey`, whatever the app holds,** even when it holds no key either. The plugin sends that subscription nothing until the app registers again. Its sender key is lost (§ 12.1), an earlier version of the plugin has written the data file (§ 15), or the server can't seal version 2 now.
+  - **The `senderPublicKey` in `info` isn't what the app holds** for that subscription: another key, none where it holds one, or one where it holds none. An answer was lost, or the server's data file was restored from a backup.
 - **When a push arrives:**
-  1. Read `v` and `blob`. If `v` is not 1, or the blob isn't 481 bytes with version `0x01`, there is no hint.
-  2. Try each push key until one opens the blob. A key that fails costs one X25519 and one failed tag.
+  1. Read `v` and `blob`. If `v` is not 1, or the blob isn't 481 bytes with a version the app opens (`0x01`, and `0x02` if it offers version 2), there is no hint.
+  2. Try each push key whose subscription agreed the blob's version, until one opens the blob. A version 2 blob is opened only with the sender's public key kept beside that push key. **For a version 2 subscription, a version 1 blob opens nothing.** A key that fails costs one X25519 (two in version 2) and one failed tag.
   3. If it opens, the message's titles are a hint for that key's sign-in, unless the message version is unknown or `sealedAt` is more than 24 hours old.
   4. **Always** run the current person's normal check, on all their servers, inside the 30 seconds iOS allows. A push for another profile's sign-in notifies nobody; that person sees the news on Home next time.
 
@@ -318,7 +343,7 @@ The relay's limits are relay § 9: the lives of a challenge (120 s), a handle (3
 |---|---|---|
 | App renews handles at | 20 days | A third of the handle's 30 days in hand, for a phone that is off for a while |
 | Handles per attest or mint | always 20 | One per sign-in; a fixed count hides how many (§§ 1 to 8) |
-| Blob size | exactly 481 bytes in v1 | Inside the relay's 1 to 3,000 bytes |
+| Blob size | exactly 481 bytes, in both versions | Inside the relay's 1 to 3,000 bytes |
 | Gap between a plugin's push requests | at least 1 s | 10 requests in 10 s at most, half the per-address limit |
 | Titles per message | 24, then **many** | |
 | Pushes per subscription | 2 per 60 minutes, 20 minutes apart | Apple's "two or three per hour" |
@@ -364,7 +389,9 @@ The relay's versions are relay § 10: its routes, the seal, each sealed layout, 
 **How a newer part meets an older one:**
 
 - **The app and the relay**, and **the plugin and the relay**, follow relay § 10. A new app that finds no route version in common with the relay mints nothing and doesn't register: the person keeps polling. A plugin that finds none sends nothing and keeps its subscriptions (§ 12.6), and the app polls.
-- **An old app, a newer plugin.** The plugin keeps every route version its `protocols` lists, and keeps sealing every blob version a stored subscription chose. It stops sealing an old blob version only when no subscription uses it.
+- **An old app, a newer plugin.** The plugin keeps every route version its `protocols` lists, and keeps sealing every blob version a stored subscription chose. It stops sealing an old blob version only when no subscription uses it. So an app that offers only blob version 1 gets the answers and the blobs it always did.
+- **A subscription moves to a newer blob version only at a register,** never by itself. A version 2 subscription is never sent a version 1 blob, even when a version 2 one can't be sealed.
+- **An older plugin, a newer plugin's data file.** The sender's private key is an optional field, so the file's own version doesn't change. A plugin that knows only blob version 1 reads the file, ignores the field, sends a version 2 subscription nothing, and drops the field the next time it writes the file. Its `info` lists only version 1 and shows no `senderPublicKey`, so the app registers again (§ 13), with version 1. If the plugin is updated again first, the subscription has no sender key, and the same `info` check repairs it (§ 12.1).
 - **A new app, an old plugin.** The app uses the highest version in `protocols` that it speaks, and sends every blob version it can open. If there is none in common (`409 no_common_blob_version`, or no common protocol), it doesn't register.
 - **A push answer the plugin doesn't know.** A v1 relay answers only `accepted`, `gone`, `again` and `refused`. A plugin treats any other string as `again` (§ 12.6).
 - **An APNs payload or a message the app doesn't know.** No hint, and the app still runs its check: any push is a reason to look.
@@ -383,7 +410,8 @@ Relay § 11 says what the relay sees, keeps and logs. In short: it keeps nothing
 
 ### 16.2 The plugin
 
-- **It stores** § 12.1's fields, and nothing else. The device row ID is Jellyfin's own internal number for the sign-in, and the blob version is a format number: neither says anything more about a person.
+- **It stores** § 12.1's fields, and nothing else. The device row ID is Jellyfin's own internal number for the sign-in, the blob version is a format number, and the sender's private key is random: none says anything more about a person.
+- **It shows the sender's public key** only to the sign-in whose subscription it belongs to (§ 11), and the private key to nobody.
 - **It sends** only push requests, to Finly's relay alone (§ 11.1): handles and blobs. No diagnostics, no analytics, no crash reports, no other address. Its `User-Agent` names the plugin and nothing about the server.
 - **The relay learns** from one request how many subscriptions a burst reaches on that server. Apple learns nothing it doesn't already: a background push to a device.
 
@@ -403,15 +431,15 @@ node make-vectors.ts check    # rebuilds the file in memory, compares byte for b
 node make-vectors.ts write    # rewrites it
 ```
 
-It needs Node 24 or later, and `@noble/curves` (2.4.0, pinned). Before it writes or checks anything, it reproduces RFC 9180 § A.2.1 (Base mode, this suite: `enc`, the shared secret, the key schedule, and two seals and opens), and it round-trips and refuses every case below.
+It needs Node 24 or later, and `@noble/curves` (2.4.0, pinned). Before it writes or checks anything, it reproduces RFC 9180 § A.2.1 (Base mode) and § A.2.3 (Auth mode), both in this suite: `enc`, the shared secret, the key schedule, and two seals and opens. It also round-trips and refuses every case below.
 
 **Every key and ephemeral key** is the first bytes of SHA-256 of a label written in `gen/make-vectors.ts`. They exist only for these vectors. The clock is 1796151700 throughout, as in the relay's vectors.
 
 | File | What it holds |
 |---|---|
-| `blob.json` | A recipient key pair, three messages (three titles, **many**, and 24 titles) with each step of HPKE (`enc`, shared secret, key, base nonce, AAD) and the blob and APNs payload. Blob refusals: a changed ciphertext byte, a changed `enc` byte, a changed version byte, a changed tag byte, and the other sign-in's key. Message cases, each in a blob that opens: `count` 25, **many** with titles, kind 0, kind 3, non-zero padding, a count one short of the titles, message version 2, and an unknown flag bit (read). An item ID in dashed form with its right bytes and .NET's wrong ones |
+| `blob.json` | A recipient key pair, three messages (three titles, **many**, and 24 titles) with each step of HPKE (`enc`, shared secret, key, base nonce, AAD) and the blob and APNs payload. Blob refusals: a changed ciphertext byte, a changed `enc` byte, a changed version byte, a changed tag byte, and the other sign-in's key. Message cases, each in a blob that opens: `count` 25, **many** with titles, kind 0, kind 3, non-zero padding, a count one short of the titles, message version 2, and an unknown flag bit (read). An item ID in dashed form with its right bytes and .NET's wrong ones. Under `version2`: a sender key pair, the first message in a version 2 blob with each step of HPKE, and the refusals: the same four changed bytes, the other sign-in's key, another sender's key, a Base-mode blob that carries version 2, and a version 1 blob relabelled as version 2 |
 
-The CryptoKit and .NET HPKE implementations used to design this protocol each opened all three of `blob.json`'s blobs to the same messages, and CryptoKit refused the four changed ones.
+The CryptoKit and .NET HPKE implementations used to design this protocol each opened all three of `blob.json`'s version 1 blobs to the same messages, and CryptoKit refused the four changed ones. CryptoKit also opens the version 2 blob to its message, and refuses every one of version 2's refusals.
 
 **The relay's vectors** (the seal, the handle, the challenge and client data, the attested key, the provider token, and the push route) are in the library, relay § 12. Its `push.json` carries an opaque 481-byte blob, the size of Finly's v1 blob.
 

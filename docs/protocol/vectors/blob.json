@@ -294,5 +294,76 @@
     "rightHex": "0f8fad5bd9cb469fa16570867728950e",
     "wrongHex": "5bad8f0fcbd99f46a16570867728950e"
   },
-  "rfc9180": "gen/rfc9180-a2-1.json (RFC 9180 § A.2.1) is reproduced before these are made: enc, shared_secret, key, base_nonce, exporter_secret, and seq 0 and 1."
+  "rfc9180": "gen/rfc9180-a2-1.json (RFC 9180 § A.2.1) is reproduced before these are made: enc, shared_secret, key, base_nonce, exporter_secret, and seq 0 and 1.",
+  "version2": {
+    "about": "Blob v2 (PROTOCOL.md § 9), to `recipient` above. HPKE Auth mode, the same suite; info 'finly/push/v2'; AAD the version byte. `sender` is the plugin's key pair for the subscription. Each refusal is opened with `recipient`'s private key and `sender`'s public key, unless it gives its own.",
+    "infoHex": "66696e6c792f707573682f7632",
+    "sender": {
+      "privateKeyHex": "4880a44036d8e683eab12059152e46c221f7c0820722458b8f632d41a0daff7c",
+      "publicKeyHex": "511420ed5bedee268da05efa3ba1407d86afc6b02a99d5e63bf08c36b4c5a52d",
+      "publicKeyB64url": "URQg7Vvt7iaNoF76O6FAfYavxrAqmdXmO_CMNrTFpS0"
+    },
+    "cases": [
+      {
+        "name": "three titles",
+        "messageHex": "01006b0f18686b0f199403010123456789abcdef0123456789abcdef01fedcba9876543210fedcba987654321002a1b2c3d4e5f60718293a4b5c6d7e8f9000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "ephemeralPrivateKeyHex": "07817f3544aa1b4b0a14f12231da1aaa8be14f1163d7471f696b1ee5083addda",
+        "encHex": "147eb0d017dad50072d62831c4ce33d7290fa049f7bb41da44a0cbb121149e64",
+        "sharedSecretHex": "a8690fa3742ab2b2bd4b5a1b334e0c24e6d2719e88249c6f95291088322fc0e9",
+        "keyHex": "9f619d31fdcf00d9ec18b7eb6271dfa6b3feccb565d459db40854cab7e5b313b",
+        "baseNonceHex": "c488274470b5bddbc8b75018",
+        "aadHex": "02",
+        "blobHex": "02147eb0d017dad50072d62831c4ce33d7290fa049f7bb41da44a0cbb121149e643d4248704a7664a9c348df1582cdbe9feba8a6476637741906f23defffdfe4ec6d993ab49307c5c753020db812e9f30b4633e4f238159fdff91c815c379071164a43539e6a15942a500833a18be9c70a8878372c1e2946ddbcdf300743e9ae42927fcdb0b8f6663277cf6d05f2fb4102170933b0ac305072f77cf398bcc8a55b5287f3e90b3d8e1410cb7052ccb120309ca9b5ce48ba3b0dee957a5f91a93826709e0c8beb498cde96201d6097da94e1c51e6afba7db8c6019d138059f47d4bc35d5a468931b07cdb904cc528bf317b7599715364b18a72eba3cd3446bac881b97fb2919e8ece8d4c88249124b12e29b9dffc118cb74f29028eaf60d6a11bcc62c18834a60ef61e72340d6d775a73ba38bf210ba6f319ee6c62e108a9d46211f7647f19ff03120833b1dbff1f9d64d5fffb793c0f3b693140952018180c117a42a77ce706641d3d25e8b1be34315b70a24047e4619f958141f454a9e076fa72e5e71955c5ed408f72a364c58f31ce7af2faf3f2d6d54302a551ec4474ef5d9f5088590e4577e7928bea984c90ff870986234ec08f7926e435ce431b80ec190b89c6b0ea239d3e785424d3cff248d86955c71cad9d6144addce4216b42d1203f4",
+        "blobB64url": "AhR-sNAX2tUActYoMcTOM9cpD6BJ97tB2kSgy7EhFJ5kPUJIcEp2ZKnDSN8Vgs2-n-uopkdmN3QZBvI97__f5OxtmTq0kwfFx1MCDbgS6fMLRjPk8jgVn9_5HIFcN5BxFkpDU55qFZQqUAgzoYvpxwqIeDcsHilG3bzfMAdD6a5Ckn_NsLj2ZjJ3z20F8vtBAhcJM7CsMFBy93zzmLzIpVtSh_PpCz2OFBDLcFLMsSAwnKm1zki6Ow3ulXpfkak4JnCeDIvrSYzeliAdYJfalOHFHmr7p9uMYBnROAWfR9S8NdWkaJMbB825BMxSi_MXt1mXFTZLGKcuujzTRGusiBuX-ykZ6Ozo1MiCSRJLEuKbnf_BGMt08pAo6vYNahG8xiwYg0pg72HnI0DW13WnO6OL8hC6bzGe5sYuEIqdRiEfdkfxn_AxIIM7Hb_x-dZNX_-3k8DztpMUCVIBgYDBF6Qqd85wZkHT0l6LG-NDFbcKJAR-Rhn5WBQfRUqeB2-nLl5xlVxe1Aj3KjZMWPMc568vrz8tbVQwKlUexEdO9dn1CIWQ5Fd-eSi-qYTJD_hwmGI07Aj3km5DXOQxuA7BkLicaw6iOdPnhUJNPP8kjYaVXHHK2dYUSt3OQha0LRID9A",
+        "blobBytes": 481,
+        "apnsPayload": "{\"aps\":{\"content-available\":1},\"v\":1,\"blob\":\"AhR-sNAX2tUActYoMcTOM9cpD6BJ97tB2kSgy7EhFJ5kPUJIcEp2ZKnDSN8Vgs2-n-uopkdmN3QZBvI97__f5OxtmTq0kwfFx1MCDbgS6fMLRjPk8jgVn9_5HIFcN5BxFkpDU55qFZQqUAgzoYvpxwqIeDcsHilG3bzfMAdD6a5Ckn_NsLj2ZjJ3z20F8vtBAhcJM7CsMFBy93zzmLzIpVtSh_PpCz2OFBDLcFLMsSAwnKm1zki6Ow3ulXpfkak4JnCeDIvrSYzeliAdYJfalOHFHmr7p9uMYBnROAWfR9S8NdWkaJMbB825BMxSi_MXt1mXFTZLGKcuujzTRGusiBuX-ykZ6Ozo1MiCSRJLEuKbnf_BGMt08pAo6vYNahG8xiwYg0pg72HnI0DW13WnO6OL8hC6bzGe5sYuEIqdRiEfdkfxn_AxIIM7Hb_x-dZNX_-3k8DztpMUCVIBgYDBF6Qqd85wZkHT0l6LG-NDFbcKJAR-Rhn5WBQfRUqeB2-nLl5xlVxe1Aj3KjZMWPMc568vrz8tbVQwKlUexEdO9dn1CIWQ5Fd-eSi-qYTJD_hwmGI07Aj3km5DXOQxuA7BkLicaw6iOdPnhUJNPP8kjYaVXHHK2dYUSt3OQha0LRID9A\"}",
+        "apnsPayloadBytes": 689
+      }
+    ],
+    "refusals": [
+      {
+        "name": "a ciphertext byte changed",
+        "blobB64url": "AhR-sNAX2tUActYoMcTOM9cpD6BJ97tB2kSgy7EhFJ5kPUJIcEp2ZKnDSN8Vgs2-n-uopkdmN3QZBvI97__f5OxtmTq0kwfFx1MCDbgS6fMLRjPk8jgVn9_5HIFcN5BxFkpDU59qFZQqUAgzoYvpxwqIeDcsHilG3bzfMAdD6a5Ckn_NsLj2ZjJ3z20F8vtBAhcJM7CsMFBy93zzmLzIpVtSh_PpCz2OFBDLcFLMsSAwnKm1zki6Ow3ulXpfkak4JnCeDIvrSYzeliAdYJfalOHFHmr7p9uMYBnROAWfR9S8NdWkaJMbB825BMxSi_MXt1mXFTZLGKcuujzTRGusiBuX-ykZ6Ozo1MiCSRJLEuKbnf_BGMt08pAo6vYNahG8xiwYg0pg72HnI0DW13WnO6OL8hC6bzGe5sYuEIqdRiEfdkfxn_AxIIM7Hb_x-dZNX_-3k8DztpMUCVIBgYDBF6Qqd85wZkHT0l6LG-NDFbcKJAR-Rhn5WBQfRUqeB2-nLl5xlVxe1Aj3KjZMWPMc568vrz8tbVQwKlUexEdO9dn1CIWQ5Fd-eSi-qYTJD_hwmGI07Aj3km5DXOQxuA7BkLicaw6iOdPnhUJNPP8kjYaVXHHK2dYUSt3OQha0LRID9A",
+        "expect": "refused"
+      },
+      {
+        "name": "an enc byte changed",
+        "blobB64url": "AhR-sNAW2tUActYoMcTOM9cpD6BJ97tB2kSgy7EhFJ5kPUJIcEp2ZKnDSN8Vgs2-n-uopkdmN3QZBvI97__f5OxtmTq0kwfFx1MCDbgS6fMLRjPk8jgVn9_5HIFcN5BxFkpDU55qFZQqUAgzoYvpxwqIeDcsHilG3bzfMAdD6a5Ckn_NsLj2ZjJ3z20F8vtBAhcJM7CsMFBy93zzmLzIpVtSh_PpCz2OFBDLcFLMsSAwnKm1zki6Ow3ulXpfkak4JnCeDIvrSYzeliAdYJfalOHFHmr7p9uMYBnROAWfR9S8NdWkaJMbB825BMxSi_MXt1mXFTZLGKcuujzTRGusiBuX-ykZ6Ozo1MiCSRJLEuKbnf_BGMt08pAo6vYNahG8xiwYg0pg72HnI0DW13WnO6OL8hC6bzGe5sYuEIqdRiEfdkfxn_AxIIM7Hb_x-dZNX_-3k8DztpMUCVIBgYDBF6Qqd85wZkHT0l6LG-NDFbcKJAR-Rhn5WBQfRUqeB2-nLl5xlVxe1Aj3KjZMWPMc568vrz8tbVQwKlUexEdO9dn1CIWQ5Fd-eSi-qYTJD_hwmGI07Aj3km5DXOQxuA7BkLicaw6iOdPnhUJNPP8kjYaVXHHK2dYUSt3OQha0LRID9A",
+        "expect": "refused"
+      },
+      {
+        "name": "the version byte changed",
+        "blobB64url": "AxR-sNAX2tUActYoMcTOM9cpD6BJ97tB2kSgy7EhFJ5kPUJIcEp2ZKnDSN8Vgs2-n-uopkdmN3QZBvI97__f5OxtmTq0kwfFx1MCDbgS6fMLRjPk8jgVn9_5HIFcN5BxFkpDU55qFZQqUAgzoYvpxwqIeDcsHilG3bzfMAdD6a5Ckn_NsLj2ZjJ3z20F8vtBAhcJM7CsMFBy93zzmLzIpVtSh_PpCz2OFBDLcFLMsSAwnKm1zki6Ow3ulXpfkak4JnCeDIvrSYzeliAdYJfalOHFHmr7p9uMYBnROAWfR9S8NdWkaJMbB825BMxSi_MXt1mXFTZLGKcuujzTRGusiBuX-ykZ6Ozo1MiCSRJLEuKbnf_BGMt08pAo6vYNahG8xiwYg0pg72HnI0DW13WnO6OL8hC6bzGe5sYuEIqdRiEfdkfxn_AxIIM7Hb_x-dZNX_-3k8DztpMUCVIBgYDBF6Qqd85wZkHT0l6LG-NDFbcKJAR-Rhn5WBQfRUqeB2-nLl5xlVxe1Aj3KjZMWPMc568vrz8tbVQwKlUexEdO9dn1CIWQ5Fd-eSi-qYTJD_hwmGI07Aj3km5DXOQxuA7BkLicaw6iOdPnhUJNPP8kjYaVXHHK2dYUSt3OQha0LRID9A",
+        "expect": "refused"
+      },
+      {
+        "name": "the tag's last byte changed",
+        "blobB64url": "AhR-sNAX2tUActYoMcTOM9cpD6BJ97tB2kSgy7EhFJ5kPUJIcEp2ZKnDSN8Vgs2-n-uopkdmN3QZBvI97__f5OxtmTq0kwfFx1MCDbgS6fMLRjPk8jgVn9_5HIFcN5BxFkpDU55qFZQqUAgzoYvpxwqIeDcsHilG3bzfMAdD6a5Ckn_NsLj2ZjJ3z20F8vtBAhcJM7CsMFBy93zzmLzIpVtSh_PpCz2OFBDLcFLMsSAwnKm1zki6Ow3ulXpfkak4JnCeDIvrSYzeliAdYJfalOHFHmr7p9uMYBnROAWfR9S8NdWkaJMbB825BMxSi_MXt1mXFTZLGKcuujzTRGusiBuX-ykZ6Ozo1MiCSRJLEuKbnf_BGMt08pAo6vYNahG8xiwYg0pg72HnI0DW13WnO6OL8hC6bzGe5sYuEIqdRiEfdkfxn_AxIIM7Hb_x-dZNX_-3k8DztpMUCVIBgYDBF6Qqd85wZkHT0l6LG-NDFbcKJAR-Rhn5WBQfRUqeB2-nLl5xlVxe1Aj3KjZMWPMc568vrz8tbVQwKlUexEdO9dn1CIWQ5Fd-eSi-qYTJD_hwmGI07Aj3km5DXOQxuA7BkLicaw6iOdPnhUJNPP8kjYaVXHHK2dYUSt3OQha0LRID9Q",
+        "expect": "refused"
+      },
+      {
+        "name": "the other sign-in's key",
+        "privateKeyHex": "957d279b9328e5c26f8ca399375b90d21f56a922cf99a27df1eb2b5e51aaee05",
+        "blobB64url": "AhR-sNAX2tUActYoMcTOM9cpD6BJ97tB2kSgy7EhFJ5kPUJIcEp2ZKnDSN8Vgs2-n-uopkdmN3QZBvI97__f5OxtmTq0kwfFx1MCDbgS6fMLRjPk8jgVn9_5HIFcN5BxFkpDU55qFZQqUAgzoYvpxwqIeDcsHilG3bzfMAdD6a5Ckn_NsLj2ZjJ3z20F8vtBAhcJM7CsMFBy93zzmLzIpVtSh_PpCz2OFBDLcFLMsSAwnKm1zki6Ow3ulXpfkak4JnCeDIvrSYzeliAdYJfalOHFHmr7p9uMYBnROAWfR9S8NdWkaJMbB825BMxSi_MXt1mXFTZLGKcuujzTRGusiBuX-ykZ6Ozo1MiCSRJLEuKbnf_BGMt08pAo6vYNahG8xiwYg0pg72HnI0DW13WnO6OL8hC6bzGe5sYuEIqdRiEfdkfxn_AxIIM7Hb_x-dZNX_-3k8DztpMUCVIBgYDBF6Qqd85wZkHT0l6LG-NDFbcKJAR-Rhn5WBQfRUqeB2-nLl5xlVxe1Aj3KjZMWPMc568vrz8tbVQwKlUexEdO9dn1CIWQ5Fd-eSi-qYTJD_hwmGI07Aj3km5DXOQxuA7BkLicaw6iOdPnhUJNPP8kjYaVXHHK2dYUSt3OQha0LRID9A",
+        "expect": "refused"
+      },
+      {
+        "name": "another sender's key",
+        "senderPublicKeyHex": "88fa07a73b6f262d4ffffed91f780bbe51fcb3f8499028d886391338ee77db4e",
+        "blobB64url": "AhR-sNAX2tUActYoMcTOM9cpD6BJ97tB2kSgy7EhFJ5kPUJIcEp2ZKnDSN8Vgs2-n-uopkdmN3QZBvI97__f5OxtmTq0kwfFx1MCDbgS6fMLRjPk8jgVn9_5HIFcN5BxFkpDU55qFZQqUAgzoYvpxwqIeDcsHilG3bzfMAdD6a5Ckn_NsLj2ZjJ3z20F8vtBAhcJM7CsMFBy93zzmLzIpVtSh_PpCz2OFBDLcFLMsSAwnKm1zki6Ow3ulXpfkak4JnCeDIvrSYzeliAdYJfalOHFHmr7p9uMYBnROAWfR9S8NdWkaJMbB825BMxSi_MXt1mXFTZLGKcuujzTRGusiBuX-ykZ6Ozo1MiCSRJLEuKbnf_BGMt08pAo6vYNahG8xiwYg0pg72HnI0DW13WnO6OL8hC6bzGe5sYuEIqdRiEfdkfxn_AxIIM7Hb_x-dZNX_-3k8DztpMUCVIBgYDBF6Qqd85wZkHT0l6LG-NDFbcKJAR-Rhn5WBQfRUqeB2-nLl5xlVxe1Aj3KjZMWPMc568vrz8tbVQwKlUexEdO9dn1CIWQ5Fd-eSi-qYTJD_hwmGI07Aj3km5DXOQxuA7BkLicaw6iOdPnhUJNPP8kjYaVXHHK2dYUSt3OQha0LRID9A",
+        "expect": "refused"
+      },
+      {
+        "name": "a Base-mode blob that carries version 2",
+        "blobB64url": "AhR-sNAX2tUActYoMcTOM9cpD6BJ97tB2kSgy7EhFJ5kX3XQJlriM-4TT8YCUAfU0NFFBBy4_dNlPXAtdZi-DRJsFAUHyYy6foLaE92xufk5i011FOuPfxUQprSUDzaLTFyFyZJajTbX9sDw7G3A3KQONaUIdJBuVbZzMQ3qeFnd6oUzjo1x8dZLzD55Ps8F1gnkJELBUp9qvudkLeREOEjuzh4pSa1tpLHOdv_flqcffrz7obcZzpf4CJkoRWhbbqEx3GYdMin8-AMA1KSG3ra8DMElGN4TIHoJyt6EXX5thbzmXiyOqrFq_9dGOjx4S-gr9YEP3Hjq9CPcHkg7d5HVx35er-VW53mGT42TmuW9Y-ixF7NKUQK9_BwEB82DeifB_BzylwZVYwh7STcSpcT9G_HjJE-xhxYn0jXgSKwObU2etsS9Xmzo5Ek_DxzHOQs71S04vN4k7067wYs0_XHl5O3tN8KoeBVHjmMGeK4pDlsoOQB-YbPBtEyL7LhBJec5fFHdjpKs6juWshmAOdF0iLfs1lqH-pdFicIjI_aubW-zA9d252SNx8F4IDn4ZGEUZo6BWhqOrtId3l2fnXfOBhNIQ3qsYF0eGq9eEbrBZZWodLYk4vlntVNaRGTlYQ",
+        "expect": "refused"
+      },
+      {
+        "name": "a version 1 blob relabelled as version 2",
+        "blobB64url": "AtGeK_d-pY7QVlw1VhBBWr8hqgiPOIFG7uQMcuJa1hhbFaK8u5E5C4lD6A4vVs57L0qmbzmiJHMaB8XkEXviWASnc94CUgbiFkaV_kdfnm2hOargBygtNJ5Sd764Zeq0E4tLrapcM1Fw1xPA4jvKgBT3rBbNiFzM3QlRuOCIGZuwEudCHNWQ1yQ56hhmZCTUh7eOQVcFVbdFQz-mwtw4ve1G6mjPkSM43n2nyoj2Edvh5VIP8_zvzB2cYCdWfAEfkUXwRTr6FlyqQwRvKekkM2PKyALDW-gK2JLEiT0-2y5LFgtYnJks6_yQ8EsMGc_UpxaSjxQNIdh4wh4G3_Ib0coxIneK276djWRXAKxqhVBvq0G3OBl4aIc5-2ri_HvZAyckyyZKKYnh7XiDjtey7BwJa5X31gwzXhaEevyAeQhJ69Ol1ZJwEhtIYPhEn1H0qUfvgJnxWklb7OAYszRQtd9Wdgcrtz7ML71YPWCIVsNntclz-bOLhVUVUpyG7Cb9IENISL7K_dRuokn0LYuulvSwevsM7chCF1pUbPVVyaXurzuVJbsWJJQNzEhHAoxRue1NtKLK8hSZ-5IYzrleI32nWV_Fj6DjJwKvdAKx0Xd0GklBEzO2J0tGEyHZf8t-oQ",
+        "expect": "refused"
+      }
+    ],
+    "rfc9180": "gen/rfc9180-a2-3.json (RFC 9180 § A.2.3) is reproduced before these are made: enc, shared_secret, key, base_nonce, exporter_secret, and seq 0 and 1."
+  }
 }

@@ -7,6 +7,7 @@ using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Database.Implementations.Entities.Security;
 using Jellyfin.Plugin.Finly.Api;
 using Jellyfin.Plugin.Finly.Configuration;
+using Jellyfin.Plugin.Finly.Sending;
 using Jellyfin.Plugin.Finly.Subscriptions;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Devices;
@@ -139,6 +140,9 @@ internal sealed class TestServer : IDisposable
     /// <summary>What the plugin logged about its subscriptions, across restarts.</summary>
     public RecordingLogger<SubscriptionService> SubscriptionsLogger { get; } = new();
 
+    /// <summary>Gets or sets the seals the plugin tried at start-up. By default they are the plugin's own, and work.</summary>
+    public SealCheck Seals { get; set; } = new(NullLogger<SealCheck>.Instance);
+
     /// <summary>Gets where a subscriptions file the plugin couldn't read is kept.</summary>
     public string UnreadPath => Path.Combine(Folder, "subscriptions.json.unread");
 
@@ -243,7 +247,7 @@ internal sealed class TestServer : IDisposable
     }
 
     private FinlyController NewController(string? body) =>
-        new(Subscriptions, Devices, Authorization, Settings)
+        new(Subscriptions, Devices, Authorization, Settings, Seals)
         {
             ControllerContext = new ControllerContext { HttpContext = NewRequest(body) },
         };
@@ -267,6 +271,11 @@ internal static class Files
         {"userId":"a0000000-0000-0000-0000-000000000001","deviceId":"ann-old","deviceRowId":1,"handle":"secret-handle","publicKey":"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk","blobVersion":1,"created":"2026-12-01T00:00:00+00:00","renewed":"2026-12-01T00:00:00+00:00"},
         {"userId":"a0000000-0000-0000-0000-000000000001","deviceId":"ann-older","deviceRowId":2}]}
         """;
+
+    /// <summary>
+    /// What version 1.1.1 of the plugin wrote for two sign-ins of one person.
+    /// </summary>
+    public const string From111 = """{"version":1,"subscriptions":[{"userId":"a0000000-0000-0000-0000-000000000001","deviceId":"ann-phone","deviceRowId":11,"handle":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH","publicKey":"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk","blobVersion":1,"created":"2026-12-01T19:01:40+00:00","renewed":"2026-12-01T19:01:40+00:00"},{"userId":"a0000000-0000-0000-0000-000000000001","deviceId":"ann-ipad","deviceRowId":12,"handle":"CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI","publicKey":"CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo","blobVersion":1,"created":"2026-12-02T19:01:40.1234567+00:00","renewed":"2026-12-02T19:01:40.1234567+00:00"}]}""";
 
     public const string NotJson = "{ not json, but a secret-handle";
 }

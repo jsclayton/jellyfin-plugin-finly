@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Jellyfin.Plugin.Finly.Subscriptions;
 using Microsoft.Extensions.Logging;
 
@@ -185,6 +187,114 @@ public sealed class SubscriptionTests : IDisposable
         var loaded = Assert.Single(_server.Store.Load());
         Assert.Equal(new Subscription(Ann, "ann-phone", 11, "handle", TestServer.Key(), 1, now, now) with { PublicKey = loaded.PublicKey }, loaded);
         Assert.Equal(TestServer.Key(), loaded.PublicKey);
+    }
+
+    [Fact]
+    public async Task FileFromVersion111LoadsAndIsWrittenBackAsItWas()
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 11, "t1");
+        _server.Devices.SignIn(Ann, "ann-ipad", 12, "t2");
+        _server.RestartWithFile(Files.From111);
+
+        var loaded = _server.Store.Load();
+        Assert.Equal(new[] { "ann-phone", "ann-ipad" }, loaded.Select(s => s.DeviceId));
+        Assert.All(loaded, s => Assert.Null(s.SenderKey));
+        _server.Store.Save(loaded);
+        Assert.Equal(Files.From111, File.ReadAllText(_server.Store.FilePath));
+
+        // One app now asks for signed pushes: only its own row gains anything.
+        _server.AsSignIn("t1");
+        Assert.Equal(200, (await _server.Put(TestServer.Handle(), TestServer.Key(), 1, 2)).Status);
+        var rows = JsonDocument.Parse(File.ReadAllText(_server.Store.FilePath)).RootElement;
+        Assert.Equal(1, rows.GetProperty("version").GetInt32());
+        var before = JsonDocument.Parse(Files.From111).RootElement.GetProperty("subscriptions");
+        Assert.Equal(before[1].GetRawText(), rows.GetProperty("subscriptions")[1].GetRawText());
+        Assert.Equal(
+            before[0].EnumerateObject().Select(p => p.Name).Append("senderPrivateKey"),
+            rows.GetProperty("subscriptions")[0].EnumerateObject().Select(p => p.Name));
+    }
+
+    [Fact]
+    public async Task SendersKeySurvivesARestartInAFileOnlyTheServerCanRead()
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 1, "t1");
+        _server.AsSignIn("t1");
+        await _server.Put(TestServer.Handle(), TestServer.Key(), 1, 2);
+        var key = _server.Subscriptions.Find(new SignIn(Ann, "ann-phone", 1))!.SenderKey;
+        Assert.NotNull(key);
+
+        _server.Restart();
+
+        Assert.Equal(key.PrivateKey, _server.Subscriptions.Find(new SignIn(Ann, "ann-phone", 1))!.SenderKey!.PrivateKey);
+        Assert.Equal(new[] { SubscriptionStore.FileName }, Directory.GetFiles(_server.Folder).Select(Path.GetFileName));
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(_server.Store.FilePath));
+        }
+
+        // It goes with its subscription.
+        var text = TestServer.Base64UrlOf(key.PrivateKey);
+        Assert.Contains(text, File.ReadAllText(_server.Store.FilePath), StringComparison.Ordinal);
+        await _server.Delete();
+        Assert.DoesNotContain(text, File.ReadAllText(_server.Store.FilePath), StringComparison.Ordinal);
+    }
+
+    /// <summary>What a version 2 row may hold for its sender's key that is no key: the field as JSON, or none.</summary>
+    public static TheoryData<string> UnusableSenderKeys() => new()
+    {
+        string.Empty,
+        "null",
+        "\"\"",
+        "\"not base64url!\"",
+        $"\"{Convert.ToBase64String(TestServer.Key(0xfb))}\"", // the standard alphabet, padded
+        $"\"{TestServer.Base64UrlOf(new byte[31])}\"",
+        $"\"{TestServer.Base64UrlOf(new byte[33])}\"",
+        "7",
+        "{\"key\":[1]}",
+    };
+
+    [Theory]
+    [MemberData(nameof(UnusableSenderKeys))]
+    public async Task VersionTwoRowWithNoUsableSenderKeyEndsNoSubscriptionAndARegisterRepairsIt(string field)
+    {
+        _server.Devices.SignIn(Ann, "ann-phone", 11, "t1");
+        _server.Devices.SignIn(Ann, "ann-ipad", 12, "t2");
+        var file = JsonNode.Parse(Files.From111)!;
+        var row = file["subscriptions"]![0]!.AsObject();
+        row["blobVersion"] = 2;
+        if (field.Length > 0)
+        {
+            row["senderPrivateKey"] = JsonNode.Parse(field);
+        }
+
+        _server.RestartWithFile(file.ToJsonString());
+
+        // Both rows load, and nothing is said to be wrong with the file.
+        Assert.Equal(2, _server.Subscriptions.Prune().Count);
+        Assert.False(File.Exists(_server.UnreadPath));
+        Assert.Empty(_server.SubscriptionsLogger.Entries);
+        _server.AsSignIn("t1");
+        var broken = (await _server.Info()).Json.GetProperty("subscription");
+        Assert.Equal("""{"registered":true,"blobVersion":2,"expiresAt":"2027-01-30T19:01:40Z"}""", broken.GetRawText());
+        Assert.Null(_server.Subscriptions.Find(new SignIn(Ann, "ann-phone", 11))!.SenderKey);
+        _server.AsSignIn("t2");
+        Assert.Equal(1, (await _server.Info()).Json.GetProperty("subscription").GetProperty("blobVersion").GetInt32());
+
+        _server.AsSignIn("t1");
+        var put = await _server.Put(TestServer.Handle(), TestServer.Key(), 1, 2);
+
+        Assert.Equal(32, Opener.Bytes(put.Json.GetProperty("senderPublicKey").GetString()!).Length);
+        _server.Restart();
+        Assert.Equal(put.Json.GetRawText(), (await _server.Info()).Json.GetProperty("subscription").GetRawText());
+    }
+
+    [Fact]
+    public void SendersKeysAreRandom()
+    {
+        var keys = Enumerable.Range(0, 32).Select(_ => Convert.ToHexString(SenderKey.New().PrivateKey)).ToList();
+
+        Assert.All(keys, k => Assert.Equal(64, k.Length));
+        Assert.Equal(keys.Count, keys.Distinct().Count());
     }
 
     [Fact]

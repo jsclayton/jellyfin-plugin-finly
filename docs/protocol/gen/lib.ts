@@ -42,7 +42,7 @@ export const testBytes = (label: string, n = 32): Uint8Array => sha256(utf8(labe
 
 export class LayoutError extends Error {}
 
-// ---------- HPKE, RFC 9180 Base mode, DHKEM(X25519, HKDF-SHA256) / HKDF-SHA256 / ChaCha20-Poly1305 (§ 9) ----------
+// ---------- HPKE, RFC 9180 Base and Auth modes, DHKEM(X25519, HKDF-SHA256) / HKDF-SHA256 / ChaCha20-Poly1305 (§ 9) ----------
 
 const KEM_ID = 0x0020, KDF_ID = 0x0001, AEAD_ID = 0x0003;
 const KEM_SUITE = concat(utf8("KEM"), u16(KEM_ID));
@@ -66,11 +66,13 @@ function labeledExpand(suite: Uint8Array, prk: Uint8Array, label: string, info: 
 
 export type HpkeContext = { enc: Uint8Array; sharedSecret: Uint8Array; key: Uint8Array; baseNonce: Uint8Array; exporterSecret: Uint8Array };
 
-function keySchedule(sharedSecret: Uint8Array, info: Uint8Array) {
+const MODE_BASE = 0x00, MODE_AUTH = 0x02;
+
+function keySchedule(mode: number, sharedSecret: Uint8Array, info: Uint8Array) {
   const empty = new Uint8Array(0);
   const pskIdHash = labeledExtract(HPKE_SUITE, empty, "psk_id_hash", empty);
   const infoHash = labeledExtract(HPKE_SUITE, empty, "info_hash", info);
-  const ctx = concat(u8(0), pskIdHash, infoHash); // mode_base = 0
+  const ctx = concat(u8(mode), pskIdHash, infoHash);
   const secret = labeledExtract(HPKE_SUITE, sharedSecret, "secret", empty);
   return {
     key: labeledExpand(HPKE_SUITE, secret, "key", ctx, 32),
@@ -79,22 +81,38 @@ function keySchedule(sharedSecret: Uint8Array, info: Uint8Array) {
   };
 }
 
-function kemSharedSecret(dh: Uint8Array, enc: Uint8Array, pkR: Uint8Array): Uint8Array {
-  if (dh.every((x) => x === 0)) throw new Error("X25519 gave all zeros"); // RFC 9180 § 7.1.4
-  const eaePrk = labeledExtract(KEM_SUITE, new Uint8Array(0), "eae_prk", dh);
-  return labeledExpand(KEM_SUITE, eaePrk, "shared_secret", concat(enc, pkR), 32);
+function dh(sk: Uint8Array, pk: Uint8Array): Uint8Array {
+  const out = x25519.getSharedSecret(sk, pk);
+  if (out.every((x) => x === 0)) throw new Error("X25519 gave all zeros"); // RFC 9180 § 7.1.4
+  return out;
+}
+
+/** ExtractAndExpand: kem_context is enc || pkR in Base mode, and enc || pkR || pkS in Auth mode. */
+function kemSharedSecret(dhOut: Uint8Array, ...kemContext: Uint8Array[]): Uint8Array {
+  const eaePrk = labeledExtract(KEM_SUITE, new Uint8Array(0), "eae_prk", dhOut);
+  return labeledExpand(KEM_SUITE, eaePrk, "shared_secret", concat(...kemContext), 32);
 }
 
 /** SetupBaseS with a given ephemeral private key (RFC 9180's DeriveKeyPair is not needed: skE is given). */
 export function setupBaseS(pkR: Uint8Array, info: Uint8Array, skE: Uint8Array): HpkeContext {
   const enc = x25519.getPublicKey(skE);
-  const sharedSecret = kemSharedSecret(x25519.getSharedSecret(skE, pkR), enc, pkR);
-  return { enc, sharedSecret, ...keySchedule(sharedSecret, info) };
+  const sharedSecret = kemSharedSecret(dh(skE, pkR), enc, pkR);
+  return { enc, sharedSecret, ...keySchedule(MODE_BASE, sharedSecret, info) };
 }
 export function setupBaseR(enc: Uint8Array, skR: Uint8Array, info: Uint8Array): HpkeContext {
   const pkR = x25519.getPublicKey(skR);
-  const sharedSecret = kemSharedSecret(x25519.getSharedSecret(skR, enc), enc, pkR);
-  return { enc, sharedSecret, ...keySchedule(sharedSecret, info) };
+  const sharedSecret = kemSharedSecret(dh(skR, enc), enc, pkR);
+  return { enc, sharedSecret, ...keySchedule(MODE_BASE, sharedSecret, info) };
+}
+/** SetupAuthS with a given ephemeral private key: the sender's own key pair is bound into the shared secret. */
+export function setupAuthS(pkR: Uint8Array, info: Uint8Array, skS: Uint8Array, skE: Uint8Array): HpkeContext {
+  const enc = x25519.getPublicKey(skE);
+  const sharedSecret = kemSharedSecret(concat(dh(skE, pkR), dh(skS, pkR)), enc, pkR, x25519.getPublicKey(skS));
+  return { enc, sharedSecret, ...keySchedule(MODE_AUTH, sharedSecret, info) };
+}
+export function setupAuthR(enc: Uint8Array, skR: Uint8Array, info: Uint8Array, pkS: Uint8Array): HpkeContext {
+  const sharedSecret = kemSharedSecret(concat(dh(skR, enc), dh(skR, pkS)), enc, x25519.getPublicKey(skR), pkS);
+  return { enc, sharedSecret, ...keySchedule(MODE_AUTH, sharedSecret, info) };
 }
 
 function nonceFor(base: Uint8Array, seq: number): Uint8Array {
@@ -120,6 +138,8 @@ export const x25519Public = (sk: Uint8Array) => x25519.getPublicKey(sk);
 
 export const BLOB_VERSION = 1;
 export const BLOB_INFO = utf8("finly/push/v1");
+export const BLOB2_VERSION = 2;
+export const BLOB2_INFO = utf8("finly/push/v2");
 export const MESSAGE_LENGTH = 432;
 export const MAX_IDS = 24;
 export const KIND = { series: 1, movie: 2 } as const;
@@ -190,6 +210,18 @@ export function openBlob(skR: Uint8Array, blob: Uint8Array): Uint8Array {
   return aeadOpen(ctx, 0, blob.subarray(0, 1), blob.subarray(33));
 }
 
+/** Blob v2: v1's layout and size with 0x02 first, sealed in Auth mode with the sender's private key. 481 bytes. */
+export function sealBlob2(pkR: Uint8Array, message: Uint8Array, skS: Uint8Array, skE: Uint8Array) {
+  const aad = u8(BLOB2_VERSION);
+  const ctx = setupAuthS(pkR, BLOB2_INFO, skS, skE);
+  return { ctx, aad, blob: concat(aad, ctx.enc, aeadSeal(ctx, 0, aad, message)) };
+}
+
+export function openBlob2(skR: Uint8Array, pkS: Uint8Array, blob: Uint8Array): Uint8Array {
+  if (blob.length !== 1 + 32 + MESSAGE_LENGTH + 16 || blob[0] !== BLOB2_VERSION) throw new LayoutError("bad blob");
+  const ctx = setupAuthR(blob.subarray(1, 33), skR, BLOB2_INFO, pkS);
+  return aeadOpen(ctx, 0, blob.subarray(0, 1), blob.subarray(33));
+}
 
 // ---------- the APNs payload that carries a blob (the relay's § 8.4) ----------
 

@@ -338,21 +338,46 @@ internal sealed record KeyPair(byte[] Private, byte[] Public)
 /// <summary>What the app does with a blob (PROTOCOL.md § 13): open it with HPKE. The plugin never opens one.</summary>
 internal static class Opener
 {
-    /// <summary>Opens a blob with the recipient's private key. Throws on any change, a wrong key or a wrong version.</summary>
+    /// <summary>Opens a version 1 blob with the recipient's private key. Throws on any change, a wrong key or a wrong version.</summary>
     public static byte[] Open(byte[] blob, byte[] privateKey)
     {
-        if (blob.Length < 1 + Hpke.KeyLength + Hpke.TagLength || blob[0] != Blob.Version)
+        if (blob.Length < 1 + Hpke.KeyLength + Hpke.TagLength || blob[0] != Blob.Version1)
         {
             throw new InvalidDataException("not a v1 blob");
         }
 
         var enc = blob[1..(1 + Hpke.KeyLength)];
-        var skR = new X25519PrivateKeyParameters(privateKey);
-        var dh = new byte[Hpke.KeyLength];
-        skR.GenerateSecret(new X25519PublicKeyParameters(enc), dh, 0);
-        var shared = Hpke.SharedSecret(dh, enc, skR.GeneratePublicKey().GetEncoded());
-        var (key, nonce) = Hpke.KeySchedule(shared, Blob.Info);
+        var shared = Hpke.SharedSecret(Agree(privateKey, enc), [.. enc, .. PublicOf(privateKey)]);
+        var (key, nonce) = Hpke.KeySchedule(Hpke.ModeBase, shared, Blob.Info(Blob.Version1));
         return Hpke.Aead(false, key, nonce, blob[..1], blob[(1 + Hpke.KeyLength)..]);
+    }
+
+    /// <summary>
+    /// Opens a version 2 blob with the recipient's private key and the sender's public key. Throws on any change, a
+    /// wrong key, another sender or a wrong version.
+    /// </summary>
+    public static byte[] OpenSigned(byte[] blob, byte[] privateKey, byte[] senderPublicKey)
+    {
+        if (blob.Length < 1 + Hpke.KeyLength + Hpke.TagLength || blob[0] != Blob.Version2)
+        {
+            throw new InvalidDataException("not a v2 blob");
+        }
+
+        var enc = blob[1..(1 + Hpke.KeyLength)];
+        byte[] dh = [.. Agree(privateKey, enc), .. Agree(privateKey, senderPublicKey)];
+        var shared = Hpke.SharedSecret(dh, [.. enc, .. PublicOf(privateKey), .. senderPublicKey]);
+        var (key, nonce) = Hpke.KeySchedule(Hpke.ModeAuth, shared, Blob.Info(Blob.Version2));
+        return Hpke.Aead(false, key, nonce, blob[..1], blob[(1 + Hpke.KeyLength)..]);
+    }
+
+    /// <summary>The public half of an X25519 private key.</summary>
+    public static byte[] PublicOf(byte[] privateKey) => new X25519PrivateKeyParameters(privateKey).GeneratePublicKey().GetEncoded();
+
+    private static byte[] Agree(byte[] privateKey, byte[] publicKey)
+    {
+        var dh = new byte[Hpke.KeyLength];
+        new X25519PrivateKeyParameters(privateKey).GenerateSecret(new X25519PublicKeyParameters(publicKey), dh, 0);
+        return dh;
     }
 
     /// <summary>Opens a blob sent as base64url.</summary>

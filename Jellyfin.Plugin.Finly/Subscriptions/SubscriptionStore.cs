@@ -1,6 +1,8 @@
 using System.Runtime.ExceptionServices;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using Jellyfin.Plugin.Finly.Sending;
 
 namespace Jellyfin.Plugin.Finly.Subscriptions;
 
@@ -166,7 +168,10 @@ public sealed class SubscriptionStore
                 throw new UnreadableFileException(UnreadableKind.BadRows);
             }
 
-            subscriptions.Add(new Subscription(row.UserId, row.DeviceId, row.DeviceRowId, row.Handle, key, row.BlobVersion, row.Created, row.Renewed));
+            // A version 2 row with no usable sender key isn't a bad row, which would end every subscription in the file.
+            // An earlier version of the plugin leaves such a row behind, since it drops the field it doesn't know.
+            var sender = row.BlobVersion == Blob.Version2 ? SenderKey.Read(row.SenderPrivateKeyText) : null;
+            subscriptions.Add(new Subscription(row.UserId, row.DeviceId, row.DeviceRowId, row.Handle, key, row.BlobVersion, row.Created, row.Renewed, sender));
         }
 
         return subscriptions;
@@ -221,6 +226,7 @@ public sealed class SubscriptionStore
                 BlobVersion = s.BlobVersion,
                 Created = s.Created,
                 Renewed = s.Renewed,
+                SenderPrivateKey = s.SenderKey is { } sender ? JsonValue.Create(Base64Url.Encode(sender.PrivateKey)) : null,
             }).ToList(),
         };
 
@@ -331,5 +337,16 @@ public sealed class SubscriptionStore
 
         [JsonPropertyName("renewed")]
         public DateTimeOffset Renewed { get; set; }
+
+        /// <summary>
+        /// Gets or sets the sender's private key, as base64url, in a version 2 row only. It is any JSON at all, so that
+        /// one of the wrong type doesn't make the file unreadable.
+        /// </summary>
+        [JsonPropertyName("senderPrivateKey")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public JsonNode? SenderPrivateKey { get; set; }
+
+        [JsonIgnore]
+        public string? SenderPrivateKeyText => SenderPrivateKey is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
     }
 }

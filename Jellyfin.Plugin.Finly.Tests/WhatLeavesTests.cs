@@ -116,6 +116,40 @@ public sealed class WhatLeavesTests : IDisposable
     }
 
     [Fact]
+    public async Task SignedPushCarriesNothingOfTheSendersKey()
+    {
+        var ann = _server.Person("ann");
+        var phone = KeyPair.New();
+        var subscription = _server.Subscribe(ann, "ann-phone", phone.Public, TestServer.Base64UrlOf(TestServer.Handle()), Blob.Version2);
+        var movie = _server.Movie(_server.Movies, "PG");
+        var firstAdded = _server.Time.Now;
+
+        _server.Add(movie);
+        _server.Advance(Burst.QuietWait);
+        var sealedAt = _server.Time.Now;
+        await _server.Run(_server.Tick());
+
+        // The same request as any other push: one handle and one blob of the same size.
+        var request = Assert.Single(_relay.Requests);
+        var pair = Assert.Single(JsonDocument.Parse(request.Body).RootElement.GetProperty("pairs").EnumerateArray());
+        Assert.Equal(new[] { "handle", "blob" }, pair.EnumerateObject().Select(p => p.Name));
+        var blob = Opener.Bytes(pair.GetProperty("blob").GetString()!);
+        Assert.Equal(Blob.Size, blob.Length);
+
+        // Neither half of the sender's key is on the wire, in the clear or inside the blob's bytes or its message.
+        var privateKey = subscription.SenderKey!.PrivateKey;
+        var publicKey = Opener.PublicOf(privateKey);
+        var message = Opener.OpenSigned(blob, phone.Private, publicKey);
+        Assert.Equal(new PushMessage(new[] { new Title(TitleKind.Movie, movie.Id) }, false, firstAdded).Encode(sealedAt), message);
+        foreach (var key in new[] { privateKey, publicKey })
+        {
+            Assert.Equal(-1, blob.AsSpan().IndexOf(key));
+            Assert.Equal(-1, message.AsSpan().IndexOf(key));
+            Assert.DoesNotContain(TestServer.Base64UrlOf(key), request.Uri + request.UserAgent + request.Body, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
     public async Task GoneFromTheRelayDeletesTheSubscription()
     {
         var ann = _server.Person("ann");
